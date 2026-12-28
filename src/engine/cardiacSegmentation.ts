@@ -6,7 +6,6 @@ import type {
   SliceContours,
   SlicePhaseContours,
 } from '../types/cmr'
-import { makeCircleContour } from './syntheticCases'
 
 /** Bilinear pixel sample in normalized image coordinates (0..1) */
 function sampleBilinear(img: ParsedDicomImage, nx: number, ny: number): number {
@@ -399,29 +398,73 @@ export function segmentSliceFromLvSeed(
     })
   }
 
-  // Segment RV Endocardium anatomically on the septal/left side of LV (radiological SAX convention)
-  const avgEpiMm = smoothEpiMm.reduce((a, b) => a + b, 0) / smoothEpiMm.length
-  const rvOffsetMm = avgEpiMm + (isSystole ? 11 : 16)
-  // Find brightest blood-pool center on the septal side (angles 140..225 deg from LV center)
-  let bestRvAngle = Math.PI * 0.96
-  let bestRvScore = -Infinity
-  for (let deg = 140; deg <= 225; deg += 10) {
-    const rad = (deg * Math.PI) / 180
-    const rx = seed.x + Math.cos(rad) * rvOffsetMm * mmToNormX
-    const ry = seed.y + Math.sin(rad) * rvOffsetMm * mmToNormY
-    const v = normVal(rx, ry)
-    // Reject saturated white chest wall fat (>0.93)
-    if (v > 0.25 && v < 0.92 && v > bestRvScore) {
-      bestRvScore = v
-      bestRvAngle = rad
-    }
+  // Anatomical cvi42 RV Endocardium Crescent:
+  // Hugs the septal arc of LV Epicardium (115°..248° in canvas coords: 7 o'clock -> 9 o'clock -> 11 o'clock)
+  // and tracks the real bright RV blood-pool free wall outward while stopping before lung/chest wall fat!
+  const rvAnglesDeg = [118, 136, 154, 172, 190, 208, 226, 244]
+  const epiRadiusAtDeg = (deg: number) => {
+    const idx = Math.round(((deg % 360) / 360) * nRays) % nRays
+    return smoothEpiMm[idx] ?? 30
   }
 
-  const rvCx = Math.max(0.08, Math.min(0.92, seed.x + Math.cos(bestRvAngle) * rvOffsetMm * mmToNormX))
-  const rvCy = Math.max(0.08, Math.min(0.92, seed.y + Math.sin(bestRvAngle) * rvOffsetMm * mmToNormY))
-  const rvRx = (isSystole ? 13 : 19) * mmToNormX
-  const rvRy = (isSystole ? 21 : 29) * mmToNormY
-  const rvEndo = makeCircleContour(rvCx, rvCy, rvRx, rvRy, 16, { crescent: true })
+  const rvInnerPts: Point2D[] = []
+  const rawRvWidthsMm: number[] = []
+  const maxAllowedRvMm = isSystole ? 23 : 33
+  const minRvMm = isSystole ? 7 : 10
+
+  for (let k = 0; k < rvAnglesDeg.length; k++) {
+    const deg = rvAnglesDeg[k]
+    const rad = (deg * Math.PI) / 180
+    const cos = Math.cos(rad)
+    const sin = Math.sin(rad)
+    const rEpi = epiRadiusAtDeg(deg)
+
+    // Taper smoothly toward anterior & inferior RV insertion tips
+    const tipWeight = Math.sin(((k + 0.5) / rvAnglesDeg.length) * Math.PI)
+    const innerR = rEpi + 1.8
+    rvInnerPts.push({
+      x: Number(Math.max(0.03, Math.min(0.97, seed.x + cos * innerR * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, seed.y + sin * innerR * mmToNormY)).toFixed(4)),
+    })
+
+    // March outward along ray from septum through RV blood pool until free-wall edge
+    const maxRayMm = Math.max(minRvMm, maxAllowedRvMm * (0.45 + 0.55 * tipWeight))
+    let detectedWidthMm = maxRayMm * 0.68
+    let seenBlood = false
+    for (let wMm = 4; wMm <= maxRayMm; wMm += 2.0) {
+      const rTest = innerR + wMm
+      const v = normVal(seed.x + cos * rTest * mmToNormX, seed.y + sin * rTest * mmToNormY)
+      if (v > bloodRef * 0.45 && v < 0.93) {
+        seenBlood = true
+        detectedWidthMm = wMm
+      } else if (seenBlood && (v < bloodRef * 0.34 || v >= 0.94)) {
+        // Reached dark RV free wall / air or bright chest wall fat
+        detectedWidthMm = Math.max(minRvMm * tipWeight, wMm - 1.5)
+        break
+      }
+    }
+    rawRvWidthsMm.push(Math.max(4.5, Math.min(maxRayMm, detectedWidthMm)))
+  }
+
+  // Smooth the outer RV width curve with a 3-point kernel for silky cvi42 crescent aesthetics
+  const smoothRvWidths = rawRvWidthsMm.map((w, i, arr) => {
+    const prev = arr[Math.max(0, i - 1)]
+    const next = arr[Math.min(arr.length - 1, i + 1)]
+    return 0.25 * prev + 0.5 * w + 0.25 * next
+  })
+
+  const rvOuterPts: Point2D[] = []
+  for (let k = rvAnglesDeg.length - 1; k >= 0; k--) {
+    const deg = rvAnglesDeg[k]
+    const rad = (deg * Math.PI) / 180
+    const rOuter = epiRadiusAtDeg(deg) + 1.8 + smoothRvWidths[k]
+    rvOuterPts.push({
+      x: Number(Math.max(0.03, Math.min(0.97, seed.x + Math.cos(rad) * rOuter * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, seed.y + Math.sin(rad) * rOuter * mmToNormY)).toFixed(4)),
+    })
+  }
+
+  const rvEndo: Point2D[] = [...rvInnerPts, ...rvOuterPts]
 
   return { lvEndo, lvEpi, rvEndo }
 }
@@ -642,3 +685,105 @@ export function computeRealAhaSegmentsFromContours(
     }
   })
 }
+
+/**
+ * Segment a non-cine SAX-plane series (REST/STRESS PERFUSION, LGE, T1/T2/T2* Maps) on its OWN slices & FOV!
+ * Produces static contours (ed === es) so Perfusion wash-in frames (20+ sec) do not falsely shrink/contract.
+ */
+export function segmentStaticSaxSeries(
+  series: DicomSeries,
+  manualSeed?: Point2D,
+  seedSliceIdx?: number
+): SlicePhaseContours[] {
+  const grid =
+    series.dicomGrid && series.dicomGrid.length > 0
+      ? series.dicomGrid
+      : (series.dicomImages ?? []).map((img) => [img])
+
+  const nSlices = Math.max(1, grid.length)
+  const anchorSlice =
+    seedSliceIdx !== undefined
+      ? Math.max(0, Math.min(nSlices - 1, seedSliceIdx))
+      : Math.floor(nSlices / 2)
+
+  // Pick the highest-contrast frame in a Perfusion bolus arrival (middle/post-bolus frame!) or frame 0 for static maps
+  const pickReferenceFrame = (frames: ParsedDicomImage[]): ParsedDicomImage => {
+    if (frames.length <= 2) return frames[0]
+    if (series.type === 'PERFUSION') {
+      // Pick frame around ~55% of wash-in where both LV blood pool & myocardium are enhanced and sharp
+      let bestFrame = frames[Math.floor(frames.length * 0.55)]
+      let bestSpread = -1
+      for (let i = Math.floor(frames.length * 0.25); i < Math.min(frames.length, Math.floor(frames.length * 0.85)); i++) {
+        const f = frames[i]
+        const spread = f.maxPixel - f.minPixel
+        if (spread > bestSpread) {
+          bestSpread = spread
+          bestFrame = f
+        }
+      }
+      return bestFrame
+    }
+    return frames[0]
+  }
+
+  const anchorImg = pickReferenceFrame(grid[anchorSlice])
+  const anchorDet = manualSeed
+    ? { center: manualSeed, radiusNorm: 0.068, confidence: 0.95 }
+    : detectLvCenterAndRadius(anchorImg, null)
+
+  const contours: SlicePhaseContours[] = new Array(nSlices)
+  for (let s = 0; s < nSlices; s++) {
+    const refImg = pickReferenceFrame(grid[s])
+    const det =
+      s === anchorSlice && manualSeed
+        ? anchorDet
+        : detectLvCenterAndRadius(refImg, null, anchorDet.center)
+    const staticContour = segmentSliceFromLvSeed(refImg, det.center, det.radiusNorm, false)
+    contours[s] = {
+      ed: staticContour,
+      es: staticContour,
+      included: true,
+      lvCenter: det.center,
+    }
+  }
+  return contours
+}
+
+/** Extract real patient First-Pass Perfusion Signal Intensity vs Time curve from a loaded PERFUSION DICOM series */
+export function extractRealPerfusionCurves(
+  series: DicomSeries,
+  contours: SlicePhaseContours[]
+): { timeS: number[]; myoSi: number[]; aifSi: number[] } | null {
+  if (!series.dicomGrid || series.dicomGrid.length === 0) return null
+  const midIdx = Math.floor(series.dicomGrid.length / 2)
+  const frames = series.dicomGrid[midIdx]
+  if (!frames || frames.length < 4) return null
+
+  const c = contours[Math.min(contours.length - 1, midIdx)]
+  if (!c || c.ed.lvEndo.length < 3 || c.ed.lvEpi.length < 3) return null
+
+  const cx = c.ed.lvEndo.reduce((a, p) => a + p.x, 0) / c.ed.lvEndo.length
+  const cy = c.ed.lvEndo.reduce((a, p) => a + p.y, 0) / c.ed.lvEndo.length
+  const midMyoPts = c.ed.lvEndo.map((p, i) => {
+    const ep = c.ed.lvEpi[i] ?? p
+    return { x: (p.x + ep.x) / 2, y: (p.y + ep.y) / 2 }
+  })
+
+  const t0 = frames[0].triggerTime || 0
+  const timeS: number[] = []
+  const myoSi: number[] = []
+  const aifSi: number[] = []
+
+  for (let i = 0; i < frames.length; i++) {
+    const img = frames[i]
+    const dtSec = img.triggerTime > t0 ? (img.triggerTime - t0) / 1000 : i * 1.1
+    timeS.push(Number(dtSec.toFixed(1)))
+    const aifVal = sampleBilinear(img, cx, cy)
+    let myoSum = 0
+    for (const pt of midMyoPts) myoSum += sampleBilinear(img, pt.x, pt.y)
+    aifSi.push(Number(Math.max(0, aifVal).toFixed(1)))
+    myoSi.push(Number(Math.max(0, myoSum / midMyoPts.length).toFixed(1)))
+  }
+  return { timeS, myoSi, aifSi }
+}
+

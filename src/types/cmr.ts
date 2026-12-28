@@ -20,6 +20,7 @@ export type SeriesType =
   | 'FLOW_AO'
   | 'FLOW_MPA'
   | 'PERFUSION'
+  | 'RVOT'
   | 'ANATOMY'
   | 'LOCALIZER'
 
@@ -211,6 +212,8 @@ export interface DicomSeries {
   dicomImages?: ParsedDicomImage[]
   /** Optional 2D [sliceIndex][phaseIndex] matrix for true SAX Cine slice + phase scrubbing */
   dicomGrid?: ParsedDicomImage[][]
+  /** Optional per-series contours (e.g. for 3-slice Perfusion, LGE, T1/T2/T2* with different FOV/slice count than SAX Cine) */
+  contours?: SlicePhaseContours[]
   /** Rendered miniature preview thumbnail for cvi42-style series filmstrip */
   thumbnailDataUrl?: string
 }

@@ -11,7 +11,9 @@ import type {
 import { SYNTHETIC_CMR_CASES } from './syntheticCases'
 import {
   computeRealAhaSegmentsFromContours,
+  extractRealPerfusionCurves,
   segmentRealDicomSaxStack,
+  segmentStaticSaxSeries,
 } from './cardiacSegmentation'
 
 export interface DicomLoadResult {
@@ -52,10 +54,13 @@ export function classifyCmrSeries(
     return 'FLOW_AO'
   }
 
-  // 3. Long-Axis Cine Views (4CH / 2CH / 3CH / LVOT)
+  // 3. Long-Axis Cine Views & Outflow Tracts / Valve Planes (MUST come BEFORE SAX_CINE so "RVOT Cine Function" never matches SAX!)
   if (/(4\s*-?\s*ch|ch\s*-?\s*4|four\s*ch|\bhla\b|4chamber)/.test(s)) return 'LAX_4CH'
   if (/(2\s*-?\s*ch|ch\s*-?\s*2|two\s*ch|\bvla\b|2chamber)/.test(s)) return 'LAX_2CH'
-  if (/(3\s*-?\s*ch|ch\s*-?\s*3|three\s*ch|\blvot\b|outflow|3chamber)/.test(s)) return 'LAX_3CH'
+  if (/(3\s*-?\s*ch|ch\s*-?\s*3|three\s*ch|\blvot\b|3chamber)/.test(s)) return 'LAX_3CH'
+  if (/(\brvot\b|\brv\s*2ch\b|\brv2ch\b|\brvla\b|outflow|aortic\s*valve|\bav\s*cine\b|mitral\s*valve|pulm\s*valve|\bpv\s*cine\b)/.test(s)) {
+    return 'RVOT'
+  }
 
   // 4. Parametric Mapping & Tissue Characterization
   if (/(t2\s*\*|t2star|starmap|iron|mge|multi-?echo)/.test(s)) return 'T2_STAR'
@@ -71,7 +76,8 @@ export function classifyCmrSeries(
 
   // 5. Short-Axis Cine Stack (GE "SA Cine Function", "FIESTA SA", Siemens "SAX TrueFISP", Philips "BTFE SA")
   if (
-    /(\bsax\b|\bsa\b|short\s*-?\s*axis|cine\s*func|sa\s*cine|fiesta\s*sa|btfe\s*sa|trufisp\s*sa|cine_sa)/.test(s)
+    /(\bsax\b|\bsa\b|short\s*-?\s*axis|sa\s*cine|fiesta\s*sa|btfe\s*sa|trufisp\s*sa|cine_sa)/.test(s) ||
+    (s.includes('cine func') && slices >= 4)
   ) {
     return 'SAX_CINE'
   }
@@ -81,7 +87,7 @@ export function classifyCmrSeries(
     return 'ANATOMY'
   }
 
-  // 7. Physics fallback: multi-phase cine stacks with multiple slices are almost certainly SAX Cine!
+  // 7. Physics fallback: multi-phase cine stacks with multiple slices are SAX Cine; single-slice cines are LAX/RVOT
   if (phases >= 10 && slices >= 4) return 'SAX_CINE'
   if (phases >= 10 && slices <= 3) return 'LAX_4CH'
   return 'ANATOMY'
@@ -869,21 +875,22 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     })
   }
 
-  // Clinical cvi42 ordering: SAX Cine -> LAX (4/2/3CH) -> LGE -> Maps (T1/T2/T2*) -> Flow -> Perfusion -> Anatomy -> Localizer
+  // Clinical cvi42 ordering: SAX Cine -> LAX (4/2/3CH/RVOT) -> LGE -> Maps (T1/T2/T2*) -> Flow -> Perfusion -> Anatomy -> Localizer
   const typePriority: Record<SeriesType, number> = {
     SAX_CINE: 1,
     LAX_4CH: 2,
     LAX_2CH: 3,
     LAX_3CH: 4,
-    LGE: 5,
-    T1_MAP: 6,
-    T2_MAP: 7,
-    T2_STAR: 8,
-    FLOW_AO: 9,
-    FLOW_MPA: 10,
-    PERFUSION: 11,
-    ANATOMY: 12,
-    LOCALIZER: 13,
+    RVOT: 5,
+    LGE: 6,
+    T1_MAP: 7,
+    T2_MAP: 8,
+    T2_STAR: 9,
+    FLOW_AO: 10,
+    FLOW_MPA: 11,
+    PERFUSION: 12,
+    ANATOMY: 13,
+    LOCALIZER: 14,
   }
   seriesList.sort((a, b) => {
     const pDiff = typePriority[a.type] - typePriority[b.type]
@@ -891,11 +898,41 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     return (b.dicomImages?.length ?? 0) - (a.dicomImages?.length ?? 0)
   })
 
+  // Auto-segment non-cine SAX-plane series (Perfusion, LGE, T1/T2/T2* Maps) on their OWN slices & FOV!
+  let realPerfTimeS: number[] | null = null
+  let realPerfRestSi: number[] | null = null
+  let realPerfStressSi: number[] | null = null
+  let realPerfAifSi: number[] | null = null
+
+  for (const ser of seriesList) {
+    if (
+      ser.type === 'PERFUSION' ||
+      ser.type === 'LGE' ||
+      ser.type === 'T1_MAP' ||
+      ser.type === 'T2_MAP' ||
+      ser.type === 'T2_STAR'
+    ) {
+      ser.contours = segmentStaticSaxSeries(ser)
+      if (ser.type === 'PERFUSION') {
+        const extracted = extractRealPerfusionCurves(ser, ser.contours)
+        if (extracted) {
+          realPerfTimeS = extracted.timeS
+          realPerfAifSi = extracted.aifSi
+          if (ser.title.toLowerCase().includes('stress')) {
+            realPerfStressSi = extracted.myoSi
+          } else {
+            realPerfRestSi = extracted.myoSi
+          }
+        }
+      }
+    }
+  }
+
   const first = entries[0]
   const baseTemplate = SYNTHETIC_CMR_CASES[0]
   const primarySax = seriesList.find((s) => s.type === 'SAX_CINE') ?? seriesList[0]
 
-  // Run full cvi42-style Temporal Motion + Dark-Ring LV/RV Segmentation across the SAX stack!
+  // Run full cvi42-style Temporal Motion + Dark-Ring LV/RV Segmentation across the SAX Cine stack!
   const segResult = segmentRealDicomSaxStack(primarySax)
   const maxPhases = Math.max(1, primarySax.phaseCount)
   const realSegments = computeRealAhaSegmentsFromContours(
@@ -929,6 +966,17 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
       scanner: first.scanner,
       indicationId: `Studi DICOM lokal (${seriesList.length} seri, ${entries.length} frame) — 100% diproses di browser`,
       indicationEn: `Local DICOM study (${seriesList.length} series, ${entries.length} frames) — 100% browser processed`,
+    },
+    tissue: {
+      ...baseTemplate.tissue,
+      ...(realPerfTimeS
+        ? {
+            perfusionTimeS: realPerfTimeS,
+            perfusionRestSi: realPerfRestSi ?? realPerfStressSi ?? baseTemplate.tissue.perfusionRestSi,
+            perfusionStressSi: realPerfStressSi ?? realPerfRestSi ?? baseTemplate.tissue.perfusionStressSi,
+            perfusionAifSi: realPerfAifSi ?? baseTemplate.tissue.perfusionAifSi,
+          }
+        : {}),
     },
     series: seriesList,
     saxContours: segResult.contours,

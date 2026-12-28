@@ -132,27 +132,49 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     activeSeries.type === 'T2_STAR' ||
     activeSeries.type === 'PERFUSION'
 
-  const editingTargetPhase: 'ed' | 'es' =
-    Math.abs(phase - cmrCase.esPhase) <= 4 ? 'es' : 'ed'
+  const isCardiacCine =
+    activeSeries.type === 'SAX_CINE' ||
+    activeSeries.type === 'LAX_4CH' ||
+    activeSeries.type === 'LAX_2CH' ||
+    activeSeries.type === 'LAX_3CH' ||
+    activeSeries.type === 'RVOT' ||
+    activeSeries.type === 'FLOW_AO' ||
+    activeSeries.type === 'FLOW_MPA'
 
-  const clampedSlice = Math.max(0, Math.min(cmrCase.saxContours.length - 1, sliceIndex))
-  const currentSliceObj = cmrCase.saxContours[clampedSlice]
+  const seriesPhaseCount = Math.max(1, activeSeries.phaseCount)
+  const displayPhase = phase % seriesPhaseCount
+
+  // Use the series' own contour stack (for real Perfusion/LGE/T1/T2/T2* with distinct FOV/slice count) or cmrCase.saxContours for SAX Cine!
+  const activeContourStack =
+    activeSeries.contours && activeSeries.contours.length > 0
+      ? activeSeries.contours
+      : cmrCase.saxContours
+
+  const editingTargetPhase: 'ed' | 'es' =
+    activeSeries.type === 'SAX_CINE' && Math.abs(displayPhase - cmrCase.esPhase) <= 4 ? 'es' : 'ed'
+
+  const clampedSlice = Math.max(0, Math.min(activeContourStack.length - 1, sliceIndex))
+  const currentSliceObj = activeContourStack[clampedSlice]
   const isSliceIncluded = currentSliceObj?.included !== false
 
-  const currentContours = interpolatePhaseContours(
-    currentSliceObj.ed,
-    currentSliceObj.es,
-    activeSeries.type === 'SAX_CINE' || activeSeries.type === 'PERFUSION' ? phase : 0,
-    cmrCase.esPhase,
-    Math.max(1, cmrCase.phaseCount)
-  )
+  // Only animate ED<->ES systolic contraction on SAX_CINE! Perfusion/LGE/Maps keep static anatomical myocardium contours!
+  const currentContours =
+    activeSeries.type === 'SAX_CINE'
+      ? interpolatePhaseContours(
+          currentSliceObj.ed,
+          currentSliceObj.es,
+          displayPhase,
+          cmrCase.esPhase,
+          seriesPhaseCount
+        )
+      : currentSliceObj.ed
 
   // Retrieve active real DICOM image (if any) so DisplayRect matches rendered pixels 1:1
   const activeDicomImg: ParsedDicomImage | undefined = (() => {
     if (!activeSeries.isRealDicom || !activeSeries.dicomImages?.length) return undefined
     if (activeSeries.dicomGrid && activeSeries.dicomGrid.length > 0) {
       const row = activeSeries.dicomGrid[Math.min(activeSeries.dicomGrid.length - 1, Math.max(0, sliceIndex))]
-      return row[phase % row.length]
+      return row[displayPhase % row.length]
     }
     const idx = Math.min(activeSeries.dicomImages.length - 1, Math.max(0, sliceIndex))
     return activeSeries.dicomImages[idx]
@@ -210,7 +232,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       cmrCase,
       series: activeSeries,
       sliceIndex: Math.min(Math.max(0, activeSeries.sliceCount - 1), sliceIndex),
-      phase,
+      phase: displayPhase,
       windowWidth,
       windowCenter,
       colorLut,
@@ -251,7 +273,10 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
       ctx.save()
       ctx.globalAlpha = alphaMul
-      strokeClosedContour(ctx, currentContours.rvEndo, size, size, '#f59e0b', 1.6 / Math.sqrt(zoom), 0.05, imgRect)
+      // Draw RV contour on SAX Cine (hide RV on Perfusion & Parametric Maps like cvi42!)
+      if (activeSeries.type === 'SAX_CINE') {
+        strokeClosedContour(ctx, currentContours.rvEndo, size, size, '#f59e0b', 1.6 / Math.sqrt(zoom), 0.05, imgRect)
+      }
       strokeClosedContour(ctx, currentContours.lvEpi, size, size, '#10b981', 1.9 / Math.sqrt(zoom), 0, imgRect)
       strokeClosedContour(ctx, currentContours.lvEndo, size, size, '#ef4444', 1.9 / Math.sqrt(zoom), 0, imgRect)
       ctx.restore()
@@ -826,15 +851,18 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               <div>
                 {t.viewport.slice}: {clampedSlice + 1}/{totalSlices}{' '}
                 {isSaxSeries && totalSlices > 1 ? `(${sliceRegionLabel})` : ''}
-                {isSaxSeries && !isSliceIncluded && (
+                {activeSeries.type === 'SAX_CINE' && !isSliceIncluded && (
                   <span className="ml-1 text-rose-400 font-semibold">[EXCL]</span>
                 )}
               </div>
               <div>
-                {t.viewport.phase}: {phase + 1}/{Math.max(1, cmrCase.phaseCount)} • TT {triggerTimeMs} ms{' '}
-                {phase === cmrCase.edPhase ? (
+                {activeSeries.type === 'PERFUSION' ? 'Frame' : t.viewport.phase}: {displayPhase + 1}/{seriesPhaseCount} •{' '}
+                {activeSeries.type === 'PERFUSION'
+                  ? `${(triggerTimeMs / 1000).toFixed(1)} s`
+                  : `TT ${triggerTimeMs} ms`}{' '}
+                {isCardiacCine && displayPhase === cmrCase.edPhase ? (
                   <span className="text-emerald-400 font-semibold">[ED]</span>
-                ) : phase === cmrCase.esPhase ? (
+                ) : isCardiacCine && displayPhase === cmrCase.esPhase ? (
                   <span className="text-amber-400 font-semibold">[ES]</span>
                 ) : null}
               </div>
@@ -896,20 +924,20 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         <div className="px-3 py-1 bg-emerald-950/50 border-t border-emerald-500/35 flex items-center justify-between text-[11px] text-emerald-200">
           <span>
             {lang === 'id'
-              ? 'Klik TEPAT DI TENGAH kavitas Ventrikel Kiri (LV) — AI akan menyelaraskan kontur LV & RV di seluruh irisan secara instan.'
-              : 'Click directly inside the center of the Left Ventricle cavity — AI will snap smooth LV & RV contours across the stack.'}
+              ? 'Klik TEPAT DI TENGAH kavitas Ventrikel Kiri (LV) — AI akan menyelaraskan kontur LV & RV di seluruh irisan seri aktif secara instan.'
+              : 'Click directly inside the center of the Left Ventricle cavity — AI will snap smooth contours across the active series.'}
           </span>
         </div>
       )}
 
       {/* cvi42-style Interactive SAX Slice Matrix Strip (Include/Exclude Basal & Apical slices) */}
-      {isSaxSeries && cmrCase.saxContours.length > 1 && !quadMode && (
+      {isSaxSeries && activeContourStack.length > 1 && !quadMode && (
         <div className="px-3 py-1.5 bg-[#0A0E14] border-t border-slate-800/80 flex items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-1">
             <span className="text-[10px] font-mono-num text-slate-500 mr-1 uppercase shrink-0">
               {lang === 'id' ? 'Matriks Irisan:' : 'Slice Matrix:'}
             </span>
-            {cmrCase.saxContours.map((sl, i) => {
+            {activeContourStack.map((sl, i) => {
               const active = i === clampedSlice
               const inc = sl.included !== false
               return (
@@ -918,12 +946,14 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                   onClick={() => onSliceChange(i)}
                   onContextMenu={(e) => {
                     e.preventDefault()
-                    onToggleSliceIncluded(i)
+                    if (activeSeries.type === 'SAX_CINE') onToggleSliceIncluded(i)
                   }}
                   title={
-                    lang === 'id'
-                      ? `Irisan ${i + 1} (${inc ? 'Masuk Simpson' : 'Dikecualikan'}) — Klik kanan untuk toggle`
-                      : `Slice ${i + 1} (${inc ? 'Included' : 'Excluded'}) — Right-click to toggle`
+                    activeSeries.type === 'SAX_CINE'
+                      ? lang === 'id'
+                        ? `Irisan ${i + 1} (${inc ? 'Masuk Simpson' : 'Dikecualikan'}) — Klik kanan untuk toggle`
+                        : `Slice ${i + 1} (${inc ? 'Included' : 'Excluded'}) — Right-click to toggle`
+                      : `Slice ${i + 1}`
                   }
                   className={`relative min-w-[26px] h-6 px-1.5 rounded text-[10px] font-mono-num font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                     active
@@ -939,24 +969,26 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               )
             })}
           </div>
-          <button
-            id="btn-toggle-slice-include"
-            onClick={() => onToggleSliceIncluded(clampedSlice)}
-            className={`shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border ${
-              isSliceIncluded
-                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-            }`}
-          >
-            <CheckSquare className="w-3 h-3" />
-            {isSliceIncluded
-              ? lang === 'id'
-                ? 'Irisan Aktif (Simpson)'
-                : 'Included in Vol'
-              : lang === 'id'
-                ? 'Dikecualikan'
-                : 'Excluded'}
-          </button>
+          {activeSeries.type === 'SAX_CINE' && (
+            <button
+              id="btn-toggle-slice-include"
+              onClick={() => onToggleSliceIncluded(clampedSlice)}
+              className={`shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border ${
+                isSliceIncluded
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+              }`}
+            >
+              <CheckSquare className="w-3 h-3" />
+              {isSliceIncluded
+                ? lang === 'id'
+                  ? 'Irisan Aktif (Simpson)'
+                  : 'Included in Vol'
+                : lang === 'id'
+                  ? 'Dikecualikan'
+                  : 'Excluded'}
+            </button>
+          )}
         </div>
       )}
 
@@ -976,36 +1008,40 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
           <div className="flex-1 flex flex-col gap-1">
             <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-400">
               <span>
-                R-R {t.viewport.phase} {phase + 1}/{Math.max(1, cmrCase.phaseCount)} ({triggerTimeMs} ms)
+                {activeSeries.type === 'PERFUSION'
+                  ? `Bolus Frame ${displayPhase + 1}/${seriesPhaseCount} (${(triggerTimeMs / 1000).toFixed(1)} s)`
+                  : `R-R ${t.viewport.phase} ${displayPhase + 1}/${seriesPhaseCount} (${triggerTimeMs} ms)`}
               </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => {
-                    if (isPlaying) onTogglePlay()
-                    onPhaseChange(cmrCase.edPhase)
-                  }}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
-                    phase === cmrCase.edPhase
-                      ? 'bg-emerald-500/25 text-emerald-300'
-                      : 'bg-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {t.viewport.snapEd} ({cmrCase.edPhase + 1})
-                </button>
-                <button
-                  onClick={() => {
-                    if (isPlaying) onTogglePlay()
-                    onPhaseChange(cmrCase.esPhase)
-                  }}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
-                    phase === cmrCase.esPhase
-                      ? 'bg-amber-500/25 text-amber-300'
-                      : 'bg-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {t.viewport.snapEs} ({cmrCase.esPhase + 1})
-                </button>
-              </div>
+              {isCardiacCine && seriesPhaseCount > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      if (isPlaying) onTogglePlay()
+                      onPhaseChange(cmrCase.edPhase % seriesPhaseCount)
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                      displayPhase === cmrCase.edPhase
+                        ? 'bg-emerald-500/25 text-emerald-300'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t.viewport.snapEd} ({(cmrCase.edPhase % seriesPhaseCount) + 1})
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (isPlaying) onTogglePlay()
+                      onPhaseChange(cmrCase.esPhase % seriesPhaseCount)
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                      displayPhase === cmrCase.esPhase
+                        ? 'bg-amber-500/25 text-amber-300'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t.viewport.snapEs} ({(cmrCase.esPhase % seriesPhaseCount) + 1})
+                  </button>
+                </div>
+              )}
             </div>
             <div className="relative h-5 flex items-center">
               <svg
@@ -1023,8 +1059,8 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               <input
                 type="range"
                 min={0}
-                max={Math.max(0, cmrCase.phaseCount - 1)}
-                value={Math.min(phase, Math.max(0, cmrCase.phaseCount - 1))}
+                max={Math.max(0, seriesPhaseCount - 1)}
+                value={displayPhase}
                 onChange={(e) => {
                   if (isPlaying) onTogglePlay()
                   onPhaseChange(Number(e.target.value))

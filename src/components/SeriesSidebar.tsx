@@ -27,6 +27,7 @@ const SERIES_BADGE: Record<SeriesType, { label: string; color: string }> = {
   FLOW_AO: { label: 'AO', color: 'bg-teal-500/20 text-teal-300 border-teal-500/35' },
   FLOW_MPA: { label: 'MPA', color: 'bg-rose-500/20 text-rose-300 border-rose-500/35' },
   PERFUSION: { label: 'PERF', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35' },
+  RVOT: { label: 'RVOT', color: 'bg-sky-500/20 text-sky-300 border-sky-500/35' },
   ANATOMY: { label: 'ANAT', color: 'bg-slate-600/25 text-slate-300 border-slate-600/40' },
   LOCALIZER: { label: 'LOC', color: 'bg-slate-700/30 text-slate-400 border-slate-700/50' },
 }
@@ -36,6 +37,7 @@ const ALL_SERIES_TYPES: SeriesType[] = [
   'LAX_4CH',
   'LAX_2CH',
   'LAX_3CH',
+  'RVOT',
   'LGE',
   'T1_MAP',
   'T2_MAP',

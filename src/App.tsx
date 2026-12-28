@@ -24,7 +24,9 @@ import {
 } from './engine/dicomLoader'
 import {
   computeRealAhaSegmentsFromContours,
+  extractRealPerfusionCurves,
   segmentRealDicomSaxStack,
+  segmentStaticSaxSeries,
 } from './engine/cardiacSegmentation'
 import { getTranslations } from './i18n/translations'
 import { TopBar } from './components/TopBar'
@@ -106,19 +108,24 @@ export function App() {
     [activeCase, fnMetrics, tissueMetrics, flowMetrics, lang, lgeAlgo]
   )
 
-  // Smooth Cine playback timer calibrated to patient heart rate!
+  // Smooth Cine playback timer calibrated to patient heart rate and active series frame count!
   useEffect(() => {
-    if (!isPlaying || activeModule === 'report') return
+    const pCount = Math.max(1, activeSeries.phaseCount)
+    if (!isPlaying || activeModule === 'report' || pCount <= 1) return
     const rrMs = (60 / Math.max(40, activeCase.patient.heartRate)) * 1000
-    const frameIntervalMs = Math.max(24, Math.min(85, rrMs / activeCase.phaseCount))
+    const frameIntervalMs =
+      activeSeries.type === 'PERFUSION'
+        ? 110
+        : Math.max(24, Math.min(85, rrMs / pCount))
     const timer = window.setInterval(() => {
-      setPhase((p) => (p + 1) % activeCase.phaseCount)
+      setPhase((p) => (p + 1) % pCount)
     }, frameIntervalMs)
     return () => window.clearInterval(timer)
-  }, [isPlaying, activeModule, activeCase.patient.heartRate, activeCase.phaseCount])
+  }, [isPlaying, activeModule, activeCase.patient.heartRate, activeSeries.phaseCount, activeSeries.type])
 
   // Keyboard shortcuts for radiology reading efficiency
   useEffect(() => {
+    const pCount = Math.max(1, activeSeries.phaseCount)
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
@@ -137,16 +144,16 @@ export function App() {
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
         setIsPlaying(false)
-        setPhase((p) => (p + 1) % activeCase.phaseCount)
+        setPhase((p) => (p + 1) % pCount)
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
         setIsPlaying(false)
-        setPhase((p) => (p - 1 + activeCase.phaseCount) % activeCase.phaseCount)
+        setPhase((p) => (p - 1 + pCount) % pCount)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeSeries.sliceCount, activeCase.phaseCount])
+  }, [activeSeries.sliceCount, activeSeries.phaseCount])
 
   const selectSeriesByType = useCallback(
     (type: SeriesType) => {
@@ -220,6 +227,21 @@ export function App() {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== activeCase.id) return c
+        // If active series has its own per-series contours (e.g. Perfusion / LGE / T1 / T2), edit those directly!
+        if (activeSeries.contours && activeSeries.contours.length > 0) {
+          const nextSeries = c.series.map((ser) => {
+            if (ser.id !== activeSeries.id || !ser.contours) return ser
+            const nextC = ser.contours.map((sl, idx) => {
+              if (idx !== sIdx) return sl
+              const nextPts = sl.ed[contourKey].map((pt, pIdx) => (pIdx === pointIdx ? newPt : pt))
+              const updated = { ...sl.ed, [contourKey]: nextPts }
+              return { ...sl, ed: updated, es: updated }
+            })
+            return { ...ser, contours: nextC }
+          })
+          return { ...c, series: nextSeries }
+        }
+
         const nextContours = c.saxContours.map((sl, idx) => {
           if (idx !== sIdx) return sl
           const targetObj = sl[phaseTarget]
@@ -258,7 +280,7 @@ export function App() {
     )
   }
 
-  // 1-Click LV Seed (cvi42 style!): Click center of LV -> re-segments entire SAX stack smoothly from that exact LV axis!
+  // 1-Click LV Seed (cvi42 style!): Click center of LV -> re-segments entire active SAX or Perfusion/LGE stack smoothly!
   const handleSeedLvCenter = (sIdx: number, seedPt: Point2D) => {
     setAiScanning(true)
     setTimeout(() => {
@@ -266,6 +288,30 @@ export function App() {
         prev.map((c) => {
           if (c.id !== activeCase.id) return c
           if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
+            if (activeSeries.type !== 'SAX_CINE') {
+              const staticContours = segmentStaticSaxSeries(activeSeries, seedPt, sIdx)
+              const perfCurves =
+                activeSeries.type === 'PERFUSION'
+                  ? extractRealPerfusionCurves(activeSeries, staticContours)
+                  : null
+              const nextSeries = c.series.map((s) =>
+                s.id === activeSeries.id ? { ...s, contours: staticContours } : s
+              )
+              return {
+                ...c,
+                series: nextSeries,
+                tissue: perfCurves
+                  ? {
+                      ...c.tissue,
+                      perfusionTimeS: perfCurves.timeS,
+                      perfusionRestSi: perfCurves.myoSi,
+                      perfusionStressSi: perfCurves.myoSi,
+                      perfusionAifSi: perfCurves.aifSi,
+                    }
+                  : c.tissue,
+              }
+            }
+
             const seg = segmentRealDicomSaxStack(activeSeries, seedPt, sIdx)
             const realSegments = computeRealAhaSegmentsFromContours(
               seg.contours,
@@ -286,8 +332,8 @@ export function App() {
       setAiScanning(false)
       showToast(
         lang === 'id'
-          ? 'Pusat LV dikunci! Kontur LV Endo, LV Epi, RV, dan Bullseye AHA telah diselaraskan di seluruh irisan.'
-          : 'LV center locked! Smooth LV Endo, LV Epi, RV contours & AHA Bullseye updated across the full stack.'
+          ? 'Pusat LV dikunci! Kontur telah diselaraskan di seluruh irisan seri aktif.'
+          : 'LV center locked! Smooth contours updated across the active series.'
       )
     }, 350)
   }
@@ -299,18 +345,27 @@ export function App() {
         if (c.id !== activeCase.id) return c
         const nextSeries = c.series.map((s) => (s.id === seriesId ? { ...s, type: newType } : s))
         const target = nextSeries.find((s) => s.id === seriesId)
-        // If user just tagged a real DICOM series as SAX_CINE, auto-run full stack segmentation on it!
         if (newType === 'SAX_CINE' && target?.isRealDicom) {
           const seg = segmentRealDicomSaxStack(target)
           const realSegments = computeRealAhaSegmentsFromContours(seg.contours, target.fovMm, c.segments)
           return {
             ...c,
-            series: nextSeries,
+            series: nextSeries.map((s) => (s.id === seriesId ? { ...s, contours: undefined } : s)),
             saxContours: seg.contours,
             edPhase: seg.edPhase,
             esPhase: seg.esPhase,
             phaseCount: Math.max(1, target.phaseCount),
             segments: realSegments,
+          }
+        }
+        if (
+          target?.isRealDicom &&
+          (newType === 'PERFUSION' || newType === 'LGE' || newType === 'T1_MAP' || newType === 'T2_MAP' || newType === 'T2_STAR')
+        ) {
+          const staticContours = segmentStaticSaxSeries(target)
+          return {
+            ...c,
+            series: nextSeries.map((s) => (s.id === seriesId ? { ...s, contours: staticContours } : s)),
           }
         }
         return { ...c, series: nextSeries }
@@ -332,6 +387,15 @@ export function App() {
         prev.map((c) => {
           if (c.id !== activeCase.id) return c
           if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
+            if (activeSeries.type !== 'SAX_CINE') {
+              const staticContours = segmentStaticSaxSeries(activeSeries)
+              return {
+                ...c,
+                series: c.series.map((s) =>
+                  s.id === activeSeries.id ? { ...s, contours: staticContours } : s
+                ),
+              }
+            }
             const seg = segmentRealDicomSaxStack(activeSeries)
             const realSegments = computeRealAhaSegmentsFromContours(
               seg.contours,
