@@ -265,11 +265,23 @@ export function App() {
     )
   }
 
-  // Toggle whether a slice is included in Simpson volumetric summation (cvi42 basal/apical exclusion)
+  // Toggle whether a slice is included in Simpson volumetric summation / MDE/T2 overlay (cvi42 basal/apical exclusion)
   const handleToggleSliceIncluded = (sIdx: number) => {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== activeCase.id) return c
+        if (activeSeries.contours && activeSeries.contours.length > 0) {
+          const nextSeries = c.series.map((ser) => {
+            if (ser.id !== activeSeries.id || !ser.contours) return ser
+            return {
+              ...ser,
+              contours: ser.contours.map((sl, idx) =>
+                idx === sIdx ? { ...sl, included: sl.included === false ? true : false } : sl
+              ),
+            }
+          })
+          return { ...c, series: nextSeries }
+        }
         const nextContours = c.saxContours.map((sl, idx) =>
           idx === sIdx ? { ...sl, included: sl.included === false ? true : false } : sl
         )
@@ -278,6 +290,41 @@ export function App() {
           : c.segments
         return { ...c, saxContours: nextContours, segments: nextSegments }
       })
+    )
+  }
+
+  // Manual 1-click Basal <-> Apical slice stack order flip (keeps anatomical view anchored)
+  const handleFlipSliceOrder = () => {
+    const total = Math.max(1, activeSeries.sliceCount)
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id !== activeCase.id) return c
+        const nextSeries = c.series.map((ser) => {
+          if (ser.id !== activeSeries.id) return ser
+          const flippedGrid = ser.dicomGrid ? [...ser.dicomGrid].reverse() : ser.dicomGrid
+          const flippedContours = ser.contours ? [...ser.contours].reverse() : ser.contours
+          return {
+            ...ser,
+            dicomGrid: flippedGrid,
+            dicomImages: flippedGrid ? flippedGrid.flat() : ser.dicomImages,
+            contours: flippedContours,
+          }
+        })
+        if (activeSeries.type === 'SAX_CINE') {
+          const flippedSax = [...c.saxContours].reverse()
+          const nextSegments = c.isCustomDicom
+            ? computeRealAhaSegmentsFromContours(flippedSax, activeSeries.fovMm, c.segments)
+            : c.segments
+          return { ...c, series: nextSeries, saxContours: flippedSax, segments: nextSegments }
+        }
+        return { ...c, series: nextSeries }
+      })
+    )
+    setSliceIndex((prev) => Math.max(0, Math.min(total - 1, total - 1 - prev)))
+    showToast(
+      lang === 'id'
+        ? 'Urutan irisan dibalik (Basal ↔ Apikal).'
+        : 'Slice order flipped (Basal ↔ Apical).'
     )
   }
 
@@ -602,6 +649,7 @@ export function App() {
               onRunAiAutoContour={handleRunAiAutoContour}
               onSeedLvCenter={handleSeedLvCenter}
               onToggleSliceIncluded={handleToggleSliceIncluded}
+              onFlipSliceOrder={handleFlipSliceOrder}
               onUpdateContourPoint={handleUpdateContourPoint}
             />
           </section>

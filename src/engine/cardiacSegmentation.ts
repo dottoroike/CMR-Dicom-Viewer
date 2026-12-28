@@ -536,6 +536,29 @@ export function segmentRealDicomSaxStack(
 
   // Step 3: Segment anchor slice, then propagate outward to Basal (0) and Apical (nSlices-1)
   const contours: SlicePhaseContours[] = new Array(nSlices)
+  const sliceConfidences = new Array<number>(nSlices).fill(0)
+  const edBrightFracs = new Array<number>(nSlices).fill(0)
+  const esBrightFracs = new Array<number>(nSlices).fill(0)
+
+  const measureCavityBrightFraction = (img: ParsedDicomImage, center: Point2D, rNorm: number): number => {
+    const ww = Math.max(1, img.windowWidth)
+    const low = img.windowCenter - ww / 2
+    const rProbe = Math.max(0.028, rNorm * 0.95)
+    let bright = 0
+    let total = 0
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        if (dx * dx + dy * dy > 10) continue
+        total++
+        const nx = center.x + (dx / 3) * rProbe
+        const ny = center.y + (dy / 3) * rProbe
+        let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+        if (img.invert) v = 1 - v
+        if (v > 0.36) bright++
+      }
+    }
+    return total > 0 ? bright / total : 0
+  }
 
   const processSlice = (sIdx: number, prior: Point2D, priorR: number): { center: Point2D; radiusNorm: number } => {
     const phases = grid[sIdx]
@@ -560,13 +583,14 @@ export function segmentRealDicomSaxStack(
     const edContours = segmentSliceFromLvSeed(edImg, blendedCenter, det.radiusNorm, false)
     const esContours = segmentSliceFromLvSeed(esImg, blendedCenter, det.radiusNorm * 0.72, true)
 
-    // Auto-exclude outermost extreme basal/apical slices on thick stacks (>10 slices) if confidence is very low
-    const isOuterCap = nSlices >= 11 && (sIdx === 0 || sIdx === nSlices - 1) && det.confidence < 0.22
+    sliceConfidences[sIdx] = det.confidence
+    edBrightFracs[sIdx] = measureCavityBrightFraction(edImg, blendedCenter, det.radiusNorm)
+    esBrightFracs[sIdx] = measureCavityBrightFraction(esImg, blendedCenter, det.radiusNorm)
 
     contours[sIdx] = {
       ed: edContours,
       es: esContours,
-      included: !isOuterCap,
+      included: true,
       lvCenter: blendedCenter,
     }
     return { center: blendedCenter, radiusNorm: det.radiusNorm }
@@ -590,6 +614,50 @@ export function segmentRealDicomSaxStack(
     const res = processSlice(s, curCenter, curR)
     curCenter = res.center
     curR = res.radiusNorm
+  }
+
+  // Step 4: Circle cvi42-style Contiguous Ventricular Extent Detection (Basal atrial/valve plane & Apical cap)
+  // Walk inward from BOTH ends and exclude contiguous non-LV slices (atria expanding in systole or lung/cap beyond apex)
+  if (nSlices >= 8) {
+    const midCenter = Math.floor(nSlices / 2)
+    const midConfs = [
+      sliceConfidences[Math.max(0, midCenter - 1)],
+      sliceConfidences[midCenter],
+      sliceConfidences[Math.min(nSlices - 1, midCenter + 1)],
+    ].sort((a, b) => a - b)
+    const refConf = Math.max(0.28, midConfs[1] ?? anchorDet.confidence)
+    const maxOuterCheck = Math.min(3, Math.floor(nSlices * 0.24))
+    const minIncludedSlices = Math.max(4, Math.ceil(nSlices * 0.5))
+    let includedCount = nSlices
+
+    // Walk inward from Basal end (Slice 0 -> 1 -> 2): reject LA / Aortic Root above mitral valve plane
+    for (let s = 0; s < maxOuterCheck && includedCount > minIncludedSlices; s++) {
+      const hasPhases = grid[s].length >= 6
+      const lowRing = sliceConfidences[s] < Math.max(0.22, refConf * 0.42)
+      const noCavity = edBrightFracs[s] < 0.14
+      const atrialExpansion =
+        hasPhases &&
+        esBrightFracs[s] > edBrightFracs[s] * 1.04 &&
+        sliceConfidences[s] < refConf * 0.72
+      if (lowRing || noCavity || atrialExpansion) {
+        contours[s].included = false
+        includedCount--
+      } else {
+        break
+      }
+    }
+
+    // Walk inward from Apical end (Slice N-1 -> N-2 -> N-3): reject solid apical cap / diaphragm / lung
+    for (let s = nSlices - 1; s >= nSlices - maxOuterCheck && includedCount > minIncludedSlices; s--) {
+      const lowRing = sliceConfidences[s] < Math.max(0.22, refConf * 0.40)
+      const noCavity = edBrightFracs[s] < 0.14
+      if (lowRing || noCavity) {
+        contours[s].included = false
+        includedCount--
+      } else {
+        break
+      }
+    }
   }
 
   return { contours, edPhase, esPhase, lvCenter: anchorResult.center }
@@ -974,25 +1042,43 @@ export function segmentStaticSaxSeries(
   // Helper: project closest 3D SAX Cine LV axis sample into target image slice!
   const getCoRegisteredPrior = (refImg: ParsedDicomImage, sliceIdx: number): { center: Point2D; radiusMm: number; included: boolean } | null => {
     if (!saxRef || saxRef.samples.length === 0) return null
-    // Find closest SAX Cine slice by sliceLocation
+
+    // Compute slice normal of target image if IPP & IOP are available for exact 3D plane-to-plane matching
+    let refNormal: [number, number, number] | null = null
+    if (refImg.ipp && refImg.iop) {
+      const [rx, ry, rz, cx, cy, cz] = refImg.iop
+      refNormal = [ry * cz - rz * cy, rz * cx - rx * cz, rx * cy - ry * cx]
+    }
+
     let closest = saxRef.samples[Math.min(saxRef.samples.length - 1, Math.round((sliceIdx / Math.max(1, nSlices - 1)) * (saxRef.samples.length - 1)))]
     let bestDist = Infinity
     for (const s of saxRef.samples) {
-      const d = Math.abs(s.sliceLocation - refImg.sliceLocation)
+      let d: number
+      if (refNormal && refImg.ipp && s.worldCenterMm) {
+        const dx = s.worldCenterMm[0] - refImg.ipp[0]
+        const dy = s.worldCenterMm[1] - refImg.ipp[1]
+        const dz = s.worldCenterMm[2] - refImg.ipp[2]
+        d = Math.abs(dx * refNormal[0] + dy * refNormal[1] + dz * refNormal[2])
+      } else {
+        d = Math.abs(s.sliceLocation - refImg.sliceLocation)
+      }
       if (d < bestDist) {
         bestDist = d
         closest = s
       }
     }
 
+    // If slice is beyond the SAX Cine ventricular span (> 14mm out-of-plane), mark excluded
+    const withinVentricularBounds = closest.included && bestDist <= 14
+
     // Prefer exact 3D IPP/IOP world projection (handles FOV 300mm vs 340mm vs 370mm automatically!)
     if (closest.worldCenterMm) {
       const projected = world3DToNormalized(refImg, closest.worldCenterMm)
       if (projected) {
-        return { center: projected, radiusMm: closest.endoRadiusMm, included: closest.included }
+        return { center: projected, radiusMm: closest.endoRadiusMm, included: withinVentricularBounds }
       }
     }
-    return { center: closest.normCenter, radiusMm: closest.endoRadiusMm, included: closest.included }
+    return { center: closest.normCenter, radiusMm: closest.endoRadiusMm, included: withinVentricularBounds }
   }
 
   const anchorImg = pickReferenceFrame(grid[anchorSlice])

@@ -522,6 +522,17 @@ function getSliceLocationRobust(dataSet: dicomParser.DataSet, fallback: number):
 }
 
 /**
+ * Compute anatomical Base -> Apex projection score from 3D DICOM ImagePositionPatient (LPS coordinates).
+ * In standard DICOM LPS (+X = Left, +Y = Posterior, +Z = Superior):
+ * - Cardiac Base (Mitral Valve / LA) sits Superior, Posterior, Right -> lower score (Slice 1 = Basal)
+ * - Cardiac Apex points Inferior, Anterior, Left (+0.55, -0.45, -0.70) -> higher score (Slice N = Apical)
+ */
+export function computeBaseToApexOrderScore(img: ParsedDicomImage): number | null {
+  if (!img.ipp) return null
+  return img.ipp[0] * 0.55 - img.ipp[1] * 0.45 - img.ipp[2] * 0.7
+}
+
+/**
  * Parse local DICOM files (.dcm, extensionless IM0001, .ima, folders, or .zip archives) 100% client-side
  * and assemble a playable, multi-series, multi-slice/multi-phase CmrCase!
  */
@@ -817,7 +828,8 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
 
   const seriesList: DicomSeries[] = []
   let idx = 0
-  let inferredHeartRate = entries.find((e) => e.heartRate >= 25)?.heartRate ?? 0
+  let cineHeartRate = 0
+  let fallbackHeartRate = entries.find((e) => e.heartRate >= 25)?.heartRate ?? 0
 
   for (const [uid, items] of grouped.entries()) {
     items.sort(
@@ -837,7 +849,7 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     }
 
     const sortedSliceKeys = Array.from(sliceMap.keys()).sort((a, b) => a - b)
-    const dicomGrid = sortedSliceKeys.map((k) => {
+    let dicomGrid = sortedSliceKeys.map((k) => {
       const phases = sliceMap.get(k)!
       phases.sort((a, b) => a.triggerTime - b.triggerTime || a.instanceNumber - b.instanceNumber)
       return phases
@@ -847,27 +859,6 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     const sliceCount = dicomGrid.length
     const phaseCount = Math.max(1, ...dicomGrid.map((row) => row.length))
 
-    // Infer Heart Rate from cine TriggerTime span if DICOM HeartRate header was 0!
-    if (inferredHeartRate === 0 && phaseCount >= 8) {
-      const midRow = dicomGrid[Math.floor(sliceCount / 2)]
-      const maxTT = Math.max(...midRow.map((m) => m.triggerTime))
-      if (maxTT > 250 && maxTT < 2200) {
-        const estRrMs = maxTT * (midRow.length / Math.max(1, midRow.length - 1))
-        const estHr = Math.round(60000 / estRrMs)
-        if (estHr >= 30 && estHr <= 190) inferredHeartRate = estHr
-      }
-    }
-
-    // Compute exact inter-slice gap from consecutive slice locations!
-    let sliceGapMm = 2
-    if (sortedSliceKeys.length >= 2) {
-      const midIdx = Math.floor(sortedSliceKeys.length / 2)
-      const pitch = Math.abs(sortedSliceKeys[midIdx] - sortedSliceKeys[Math.max(0, midIdx - 1)])
-      if (pitch > 0 && pitch < 25) {
-        sliceGapMm = Math.max(0, Number((pitch - first.image.sliceThicknessMm).toFixed(1)))
-      }
-    }
-
     const classifiedType = classifyCmrSeries(`${first.seriesDesc} ${first.protocol}`, {
       sliceCount,
       phaseCount,
@@ -875,6 +866,76 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
       sequenceName: first.sequenceName,
       imageType: first.imageType,
     })
+
+    // Clinical cvi42 3D Anatomical Ordering (Base -> Apex) for Short-Axis stacks!
+    // In DICOM LPS (+X=Left, +Y=Posterior, +Z=Superior), the cardiac Base is Superior/Posterior/Right
+    // and the Apex points Inferior/Anterior/Left (+0.55, -0.45, -0.70). Sorting ascending guarantees
+    // Slice 1 = Basal and Slice N = Apical across GE SIGNA, Siemens, Philips & Canon!
+    const isSaxFamily =
+      classifiedType === 'SAX_CINE' ||
+      classifiedType === 'LGE' ||
+      classifiedType === 'T1_MAP' ||
+      classifiedType === 'T2_MAP' ||
+      classifiedType === 'T2_STAR' ||
+      classifiedType === 'PERFUSION'
+
+    if (isSaxFamily && sliceCount >= 2 && dicomGrid.every((row) => row[0]?.ipp !== undefined)) {
+      dicomGrid = [...dicomGrid].sort((rowA, rowB) => {
+        const sA = computeBaseToApexOrderScore(rowA[0]) ?? rowA[0].sliceLocation
+        const sB = computeBaseToApexOrderScore(rowB[0]) ?? rowB[0].sliceLocation
+        return sA - sB
+      })
+    }
+
+    // Prefer Heart Rate directly from cardiac cine series (SAX_CINE / LAX / RVOT) rather than localizers!
+    const isCardiacGatedCine =
+      phaseCount >= 10 &&
+      (classifiedType === 'SAX_CINE' ||
+        classifiedType === 'LAX_4CH' ||
+        classifiedType === 'LAX_2CH' ||
+        classifiedType === 'LAX_3CH' ||
+        classifiedType === 'RVOT')
+
+    if (isCardiacGatedCine && cineHeartRate === 0) {
+      const midRow = dicomGrid[Math.floor(sliceCount / 2)]
+      const maxTT = Math.max(...midRow.map((m) => m.triggerTime))
+      if (maxTT > 250 && maxTT < 2200) {
+        const estRrMs = maxTT * (midRow.length / Math.max(1, midRow.length - 1))
+        const estHr = Math.round(60000 / estRrMs)
+        if (estHr >= 30 && estHr <= 190) cineHeartRate = estHr
+      }
+      if (cineHeartRate === 0) {
+        const tagHr = items.find((it) => it.heartRate >= 25)?.heartRate ?? 0
+        if (tagHr >= 25) cineHeartRate = tagHr
+      }
+    } else if (fallbackHeartRate === 0 && phaseCount >= 8) {
+      const midRow = dicomGrid[Math.floor(sliceCount / 2)]
+      const maxTT = Math.max(...midRow.map((m) => m.triggerTime))
+      if (maxTT > 250 && maxTT < 2200) {
+        const estRrMs = maxTT * (midRow.length / Math.max(1, midRow.length - 1))
+        const estHr = Math.round(60000 / estRrMs)
+        if (estHr >= 30 && estHr <= 190) fallbackHeartRate = estHr
+      }
+    }
+
+    // Compute exact inter-slice gap from 3D IPP Euclidean spacing (fallback to SliceLocation pitch)
+    let sliceGapMm = 2
+    if (dicomGrid.length >= 2) {
+      const midIdx = Math.floor(dicomGrid.length / 2)
+      const imgA = dicomGrid[Math.max(0, midIdx - 1)][0]
+      const imgB = dicomGrid[midIdx][0]
+      let pitch = Math.abs(imgB.sliceLocation - imgA.sliceLocation)
+      if (imgA.ipp && imgB.ipp) {
+        pitch = Math.hypot(
+          imgB.ipp[0] - imgA.ipp[0],
+          imgB.ipp[1] - imgA.ipp[1],
+          imgB.ipp[2] - imgA.ipp[2]
+        )
+      }
+      if (pitch > 0 && pitch < 25) {
+        sliceGapMm = Math.max(0, Number((pitch - first.image.sliceThicknessMm).toFixed(1)))
+      }
+    }
 
     // Render crisp miniature MRI thumbnail from middle slice, first phase
     const thumbImg = dicomGrid[Math.floor(sliceCount / 2)]?.[0] ?? items[0].image
@@ -892,11 +953,13 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
       sliceGapMm,
       fovMm: Math.round(first.image.columns * first.image.pixelSpacingMm[1]),
       isRealDicom: true,
-      dicomImages: items.map((x) => x.image),
+      dicomImages: dicomGrid.flat(),
       dicomGrid,
       thumbnailDataUrl,
     })
   }
+
+  const inferredHeartRate = cineHeartRate || fallbackHeartRate
 
   // Clinical cvi42 ordering: SAX Cine -> LAX (4/2/3CH/RVOT) -> LGE -> LGE LAX -> Maps (T1/T2/T2*) -> Flow -> Perfusion -> Anatomy -> Localizer
   const typePriority: Record<SeriesType, number> = {

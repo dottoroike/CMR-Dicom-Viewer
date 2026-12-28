@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  ArrowUpDown,
   CheckSquare,
   Circle,
   Compass,
@@ -59,6 +60,7 @@ interface CmrViewportProps {
   onRunAiAutoContour: () => void
   onSeedLvCenter: (sliceIndex: number, seedPt: Point2D) => void
   onToggleSliceIncluded: (sliceIndex: number) => void
+  onFlipSliceOrder: () => void
   onUpdateContourPoint: (
     sliceIndex: number,
     phaseTarget: 'ed' | 'es',
@@ -95,6 +97,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   onRunAiAutoContour,
   onSeedLvCenter,
   onToggleSliceIncluded,
+  onFlipSliceOrder,
   onUpdateContourPoint,
 }) => {
   const t = getTranslations(lang)
@@ -245,11 +248,10 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     const imgRect = computeImageDisplayRect(activeDicomImg, size, size)
 
     // Draw sleek cvi42-style contours on SAX family aligned 1:1 with imgRect!
-    if (showContours && isSaxSeries) {
-      const alphaMul = isSliceIncluded ? 1 : 0.35
-
+    // Excluded slices (above mitral valve / beyond apex) show ZERO contours & handles, matching Circle cvi42!
+    if (showContours && isSaxSeries && isSliceIncluded) {
       // Subtle translucent myocardial ring highlight (between LV Epi and LV Endo) ala cvi42
-      if (isSliceIncluded && currentContours.lvEpi.length >= 3 && currentContours.lvEndo.length >= 3) {
+      if (currentContours.lvEpi.length >= 3 && currentContours.lvEndo.length >= 3) {
         ctx.save()
         ctx.beginPath()
         currentContours.lvEpi.forEach((p, i) => {
@@ -272,7 +274,6 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       }
 
       ctx.save()
-      ctx.globalAlpha = alphaMul
       // Draw RV contour on SAX Cine (hide RV on Perfusion & Parametric Maps like cvi42!)
       if (activeSeries.type === 'SAX_CINE') {
         strokeClosedContour(ctx, currentContours.rvEndo, size, size, '#f59e0b', 1.6 / Math.sqrt(zoom), 0.05, imgRect)
@@ -282,7 +283,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       ctx.restore()
 
       // Optional cvi42 AHA 6-Sector Reference Spokes overlay
-      if (showAhaSpokes && isSliceIncluded) {
+      if (showAhaSpokes) {
         const cx = imgRect.x + (currentContours.lvEndo.reduce((a, p) => a + p.x, 0) / currentContours.lvEndo.length) * imgRect.w
         const cy = imgRect.y + (currentContours.lvEndo.reduce((a, p) => a + p.y, 0) / currentContours.lvEndo.length) * imgRect.h
         const maxR = Math.max(
@@ -452,7 +453,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         antiAliasingEnabled,
         flowOffsetCmS,
       })
-      if (st === 'SAX_CINE' && showContours) {
+      if (st === 'SAX_CINE' && showContours && isSliceIncluded) {
         const serImg = ser.dicomGrid?.[Math.min((ser.dicomGrid.length || 1) - 1, clampedSlice)]?.[phase % Math.max(1, ser.phaseCount)]
         const qRect = computeImageDisplayRect(serImg, w, h)
         strokeClosedContour(ctx, currentContours.rvEndo, w, h, '#f59e0b', 1.4, 0, qRect)
@@ -465,6 +466,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     cmrCase,
     activeSeries,
     clampedSlice,
+    isSliceIncluded,
     phase,
     windowWidth,
     windowCenter,
@@ -504,7 +506,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     }
 
     if (tool === 'contour_lv_endo' || tool === 'contour_lv_epi' || tool === 'contour_rv_endo') {
-      if (!isSaxSeries) return
+      if (!isSaxSeries || !isSliceIncluded) return
       const contourKey =
         tool === 'contour_lv_endo' ? 'lvEndo' : tool === 'contour_lv_epi' ? 'lvEpi' : 'rvEndo'
       const pts = currentContours[contourKey]
@@ -851,7 +853,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               <div>
                 {t.viewport.slice}: {clampedSlice + 1}/{totalSlices}{' '}
                 {isSaxSeries && totalSlices > 1 ? `(${sliceRegionLabel})` : ''}
-                {activeSeries.type === 'SAX_CINE' && !isSliceIncluded && (
+                {isSaxSeries && !isSliceIncluded && (
                   <span className="ml-1 text-rose-400 font-semibold">[EXCL]</span>
                 )}
               </div>
@@ -867,6 +869,21 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                 ) : null}
               </div>
             </div>
+
+            {/* Clean cvi42 Excluded-Slice Notice Pill (bottom-center, zero clutter over anatomy!) */}
+            {isSaxSeries && !isSliceIncluded && (
+              <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-slate-950/88 backdrop-blur px-2.5 py-1 rounded-md border border-rose-500/35 text-[10.5px] text-slate-200 shadow-lg">
+                <span className="text-rose-300 font-medium">
+                  {lang === 'id' ? 'Di luar batas LV (Dikecualikan)' : 'Outside LV bounds (Excluded)'}
+                </span>
+                <button
+                  onClick={() => onToggleSliceIncluded(clampedSlice)}
+                  className="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 font-semibold transition-colors cursor-pointer"
+                >
+                  {lang === 'id' ? 'Aktifkan' : 'Include'}
+                </button>
+              </div>
+            )}
 
             <div className="pointer-events-none absolute bottom-2.5 right-2.5 text-right text-[10.5px] font-mono-num leading-tight text-slate-300 bg-slate-950/75 backdrop-blur-xs px-2 py-1.5 rounded-md border border-slate-800/70">
               <div>
@@ -930,7 +947,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         </div>
       )}
 
-      {/* cvi42-style Interactive SAX Slice Matrix Strip (Include/Exclude Basal & Apical slices) */}
+      {/* cvi42-style Interactive SAX Slice Matrix Strip (Include/Exclude Basal & Apical slices + Flip Base<->Apex) */}
       {isSaxSeries && activeContourStack.length > 1 && !quadMode && (
         <div className="px-3 py-1.5 bg-[#0A0E14] border-t border-slate-800/80 flex items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-1">
@@ -946,14 +963,12 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                   onClick={() => onSliceChange(i)}
                   onContextMenu={(e) => {
                     e.preventDefault()
-                    if (activeSeries.type === 'SAX_CINE') onToggleSliceIncluded(i)
+                    onToggleSliceIncluded(i)
                   }}
                   title={
-                    activeSeries.type === 'SAX_CINE'
-                      ? lang === 'id'
-                        ? `Irisan ${i + 1} (${inc ? 'Masuk Simpson' : 'Dikecualikan'}) — Klik kanan untuk toggle`
-                        : `Slice ${i + 1} (${inc ? 'Included' : 'Excluded'}) — Right-click to toggle`
-                      : `Slice ${i + 1}`
+                    lang === 'id'
+                      ? `Irisan ${i + 1} (${inc ? 'Aktif' : 'Dikecualikan'}) — Klik kanan untuk toggle`
+                      : `Slice ${i + 1} (${inc ? 'Included' : 'Excluded'}) — Right-click to toggle`
                   }
                   className={`relative min-w-[26px] h-6 px-1.5 rounded text-[10px] font-mono-num font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                     active
@@ -969,11 +984,24 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               )
             })}
           </div>
-          {activeSeries.type === 'SAX_CINE' && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              id="btn-flip-slice-order"
+              onClick={onFlipSliceOrder}
+              title={
+                lang === 'id'
+                  ? 'Balik urutan irisan Basal ↔ Apikal untuk seri ini'
+                  : 'Flip Basal ↔ Apical slice order for this series'
+              }
+              className="flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border bg-slate-800/70 border-slate-700/80 text-slate-300 hover:text-teal-200 hover:border-teal-500/40 transition-colors"
+            >
+              <ArrowUpDown className="w-3 h-3" />
+              <span>{lang === 'id' ? 'Balik B↔A' : 'Flip B↔A'}</span>
+            </button>
             <button
               id="btn-toggle-slice-include"
               onClick={() => onToggleSliceIncluded(clampedSlice)}
-              className={`shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border ${
+              className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border ${
                 isSliceIncluded
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                   : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
@@ -981,14 +1009,18 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             >
               <CheckSquare className="w-3 h-3" />
               {isSliceIncluded
-                ? lang === 'id'
-                  ? 'Irisan Aktif (Simpson)'
-                  : 'Included in Vol'
+                ? activeSeries.type === 'SAX_CINE'
+                  ? lang === 'id'
+                    ? 'Irisan Aktif (Simpson)'
+                    : 'Included in Vol'
+                  : lang === 'id'
+                    ? 'Irisan Aktif'
+                    : 'Included'
                 : lang === 'id'
                   ? 'Dikecualikan'
                   : 'Excluded'}
             </button>
-          )}
+          </div>
         </div>
       )}
 
