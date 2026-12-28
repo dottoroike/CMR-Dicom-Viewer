@@ -1,8 +1,9 @@
-import React, { useState } from 'react'
-import { ShieldCheck, UploadCloud, User } from 'lucide-react'
+import React, { useRef, useState } from 'react'
+import { FolderOpen, ShieldCheck, UploadCloud, User } from 'lucide-react'
 import type { CmrCase, DicomSeries, Language, PatientDemographics, SeriesType } from '../types/cmr'
 import { getTranslations } from '../i18n/translations'
 import { computeBsa } from '../engine/referenceRanges'
+import { extractFilesFromDataTransfer } from '../engine/dicomLoader'
 
 interface SeriesSidebarProps {
   cmrCase: CmrCase
@@ -37,14 +38,18 @@ export const SeriesSidebar: React.FC<SeriesSidebarProps> = ({
 }) => {
   const t = getTranslations(lang)
   const [dragging, setDragging] = useState(false)
+  const sidebarFileRef = useRef<HTMLInputElement | null>(null)
+  const sidebarFolderRef = useRef<HTMLInputElement | null>(null)
   const p = cmrCase.patient
   const bsa = computeBsa(p.heightCm, p.weightKg)
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault()
+    e.stopPropagation()
     setDragging(false)
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onDropDicomFiles(e.dataTransfer.files)
+    const files = await extractFilesFromDataTransfer(e.dataTransfer)
+    if (files.length > 0) {
+      onDropDicomFiles(files)
     }
   }
 
@@ -99,11 +104,57 @@ export const SeriesSidebar: React.FC<SeriesSidebarProps> = ({
         })}
       </div>
 
-      {/* Local DICOM Dropzone */}
+      {/* Local DICOM Dropzone + Quick Pickers */}
       <div className="px-2.5 py-2 border-t border-slate-800/80">
-        <div className="rounded-lg border border-dashed border-slate-700/90 bg-[#0A0E14] p-2 text-center">
+        <div className="rounded-lg border border-dashed border-slate-700/90 hover:border-teal-500/60 bg-[#0A0E14] p-2 text-center transition-colors">
           <UploadCloud className="w-4 h-4 text-teal-400 mx-auto mb-1" />
-          <div className="text-[10px] text-slate-400 leading-snug">{t.sidebar.dropDicomHint}</div>
+          <div className="text-[10px] text-slate-400 leading-snug">
+            {lang === 'id'
+              ? 'Tarik file, folder DICOM, atau .zip ke mana saja di layar'
+              : 'Drop DICOM files, folder, or .zip anywhere on screen'}
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={() => sidebarFileRef.current?.click()}
+              className="px-1.5 py-1 rounded bg-slate-800/90 hover:bg-slate-700 text-[10px] font-medium text-slate-200 cursor-pointer"
+            >
+              {lang === 'id' ? 'File / ZIP' : 'Files / ZIP'}
+            </button>
+            <button
+              type="button"
+              onClick={() => sidebarFolderRef.current?.click()}
+              className="px-1.5 py-1 rounded bg-teal-600/20 hover:bg-teal-600/30 border border-teal-500/35 text-[10px] font-medium text-teal-200 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <FolderOpen className="w-3 h-3" />
+              Folder
+            </button>
+          </div>
+          <input
+            ref={sidebarFileRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                onDropDicomFiles(e.target.files)
+                e.target.value = ''
+              }
+            }}
+          />
+          <input
+            ref={sidebarFolderRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                onDropDicomFiles(e.target.files)
+                e.target.value = ''
+              }
+            }}
+          />
           <div className="mt-1.5 flex items-center justify-center gap-1 text-[9.5px] text-emerald-400 font-medium">
             <ShieldCheck className="w-3 h-3" />
             {t.sidebar.localPrivacy}

@@ -185,6 +185,8 @@ export interface ParsedDicomImage {
   pixelData: Float32Array
   minPixel: number
   maxPixel: number
+  invert?: boolean
+  transferSyntax?: string
 }
 
 export interface DicomSeries {
@@ -199,6 +201,8 @@ export interface DicomSeries {
   fovMm: number
   isRealDicom?: boolean
   dicomImages?: ParsedDicomImage[]
+  /** Optional 2D [sliceIndex][phaseIndex] matrix for true SAX Cine slice + phase scrubbing */
+  dicomGrid?: ParsedDicomImage[][]
 }
 
 export interface CmrCase {

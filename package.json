@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "dicom-parser": "^1.8.21",
+    "jpeg-lossless-decoder-js": "^2.1.2",
+    "jszip": "^3.10.2",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

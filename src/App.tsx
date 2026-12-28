@@ -18,7 +18,11 @@ import {
   computeTissueMetrics,
 } from './engine/referenceRanges'
 import { synthesizeClinicalIntelligence } from './engine/clinicalIntelligence'
-import { autoDetectContoursFromDicom, loadDicomFilesToCase } from './engine/dicomLoader'
+import {
+  autoDetectContoursFromDicom,
+  extractFilesFromDataTransfer,
+  loadDicomFilesToCase,
+} from './engine/dicomLoader'
 import { getTranslations } from './i18n/translations'
 import { TopBar } from './components/TopBar'
 import { SeriesSidebar } from './components/SeriesSidebar'
@@ -51,8 +55,10 @@ export function App() {
   const [flowOffsetCmS, setFlowOffsetCmS] = useState<number>(0)
   const [antiAliasingEnabled, setAntiAliasingEnabled] = useState<boolean>(true)
 
-  // AI auto-contour feedback & toast notifications
+  // AI auto-contour feedback, DICOM loader state & toast notifications
   const [aiScanning, setAiScanning] = useState<boolean>(false)
+  const [dicomLoading, setDicomLoading] = useState<boolean>(false)
+  const [globalDragging, setGlobalDragging] = useState<boolean>(false)
   const [toast, setToast] = useState<string | null>(null)
 
   const t = getTranslations(lang)
@@ -256,34 +262,97 @@ export function App() {
     }, 1050)
   }
 
-  // Real Client-Side DICOM file loader
+  // Real Client-Side DICOM file / folder / ZIP loader
   const handleUploadDicomFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList)
     if (files.length === 0) return
+    setDicomLoading(true)
     try {
-      const { cmrCase, parsedCount, skippedCount } = await loadDicomFilesToCase(files)
+      const { cmrCase, parsedCount, skippedCount, unsupportedSyntaxes } = await loadDicomFilesToCase(files)
       setCases((prev) => [cmrCase, ...prev])
       setActiveCaseId(cmrCase.id)
       setActiveSeriesId(cmrCase.series[0].id)
       setSliceIndex(0)
       setPhase(0)
+      setQuadMode(false)
+      setIsPlaying(cmrCase.phaseCount > 1)
       setActiveModule('viewer')
+      const syntaxWarn =
+        unsupportedSyntaxes.length > 0
+          ? lang === 'id'
+            ? ` (Syntax kompresi belum didukung: ${unsupportedSyntaxes.join(', ')})`
+            : ` (Unsupported syntax: ${unsupportedSyntaxes.join(', ')})`
+          : ''
       showToast(
         lang === 'id'
-          ? `DICOM berhasil dimuat secara lokal: ${parsedCount} citra (${cmrCase.series.length} seri)${skippedCount > 0 ? `, ${skippedCount} dilewati` : ''}.`
-          : `Loaded local DICOM study: ${parsedCount} images (${cmrCase.series.length} series)${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}.`
+          ? `DICOM dimuat lokal: ${parsedCount} frame (${cmrCase.series.length} seri)${skippedCount > 0 ? `, ${skippedCount} dilewati` : ''}${syntaxWarn}`
+          : `Loaded local DICOM: ${parsedCount} frames (${cmrCase.series.length} series)${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}${syntaxWarn}`
       )
-    } catch {
-      showToast(
-        lang === 'id'
-          ? 'File tidak mengandung citra DICOM (.dcm) yang valid. Pastikan memilih file DICOM MRI standar.'
-          : 'No valid DICOM (.dcm) images detected. Please select standard MRI DICOM files.'
-      )
+    } catch (err) {
+      const unsupported = (err as Error & { unsupportedSyntaxes?: string[] })?.unsupportedSyntaxes ?? []
+      if (unsupported.length > 0) {
+        showToast(
+          lang === 'id'
+            ? `DICOM terdeteksi, namun Transfer Syntax kompresi belum didukung browser: ${unsupported.join(', ')} (misal JPEG2000). Konversi ke Uncompressed / JPEG Lossless.`
+            : `DICOM detected, but compressed Transfer Syntax is not supported in browser: ${unsupported.join(', ')}.`
+        )
+      } else {
+        showToast(
+          lang === 'id'
+            ? `Tidak ditemukan citra DICOM valid dari ${files.length} file. Coba pilih folder DICOM atau file .zip studi MRI.`
+            : `No valid DICOM pixel images found across ${files.length} file(s). Try selecting the DICOM folder or study .zip.`
+        )
+      }
+    } finally {
+      setDicomLoading(false)
+    }
+  }
+
+  const handleGlobalDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setGlobalDragging(false)
+    const files = await extractFilesFromDataTransfer(e.dataTransfer)
+    if (files.length > 0) {
+      handleUploadDicomFiles(files)
     }
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#090B0E] text-[#E6EDF3] overflow-hidden">
+    <div
+      onDragOver={(e) => {
+        e.preventDefault()
+        if (!globalDragging) setGlobalDragging(true)
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setGlobalDragging(false)
+      }}
+      onDrop={handleGlobalDrop}
+      className="h-screen w-screen flex flex-col bg-[#090B0E] text-[#E6EDF3] overflow-hidden relative"
+    >
+      {globalDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 bg-teal-950/75 backdrop-blur-xs border-2 border-dashed border-teal-400 flex items-center justify-center">
+          <div className="bg-[#0D131C] border border-teal-500/50 rounded-xl px-8 py-6 text-center shadow-2xl">
+            <div className="text-base font-bold text-teal-200">
+              {lang === 'id' ? 'Lepas File / Folder / ZIP DICOM di Sini' : 'Drop DICOM Files / Folder / ZIP Here'}
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              {lang === 'id'
+                ? 'Mendukung .dcm, file tanpa ekstensi (IM0001), .ima, Multi-Frame, JPEG Lossless, & .zip • 100% Lokal'
+                : 'Supports .dcm, extensionless (IM0001), .ima, Multi-Frame, JPEG Lossless & .zip • 100% Local'}
+            </div>
+          </div>
+        </div>
+      )}
+      {dicomLoading && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center">
+          <div className="bg-[#0F151F] border border-teal-500/40 rounded-xl px-6 py-4 flex items-center gap-3 shadow-2xl">
+            <div className="w-5 h-5 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
+            <span className="text-xs font-medium text-slate-100">
+              {lang === 'id' ? 'Memindai & mendekode studi DICOM secara lokal...' : 'Scanning & decoding DICOM study locally...'}
+            </span>
+          </div>
+        </div>
+      )}
       <TopBar
         cases={cases}
         activeCase={activeCase}

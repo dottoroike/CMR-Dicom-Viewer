@@ -45,6 +45,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const t = getTranslations(lang)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const folderInputRef = useRef<HTMLInputElement | null>(null)
 
   const modules: ModuleId[] = ['viewer', 'function', 'tissue', 'flow', 'strain', 'report']
 
@@ -86,16 +87,37 @@ export const TopBar: React.FC<TopBarProps> = ({
             id="btn-load-dicom"
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#151C26] hover:bg-slate-800 border border-slate-700/80 text-slate-200 transition-colors cursor-pointer shrink-0"
-            title={t.sidebar.dropDicomHint}
+            title={lang === 'id' ? 'Pilih file DICOM (tanpa ekstensi / .dcm / .ima / .zip)' : 'Select DICOM files (extensionless / .dcm / .ima / .zip)'}
           >
             <FolderUp className="w-3.5 h-3.5 text-teal-400" />
             <span className="hidden sm:inline">{t.topbar.loadDicom}</span>
+          </button>
+          <button
+            id="btn-load-dicom-folder"
+            onClick={() => folderInputRef.current?.click()}
+            className="flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium bg-[#151C26] hover:bg-slate-800 border border-slate-700/80 text-slate-300 transition-colors cursor-pointer shrink-0"
+            title={lang === 'id' ? 'Pilih seluruh folder studi DICOM (PACS / CD MRI)' : 'Select entire DICOM study folder (PACS / MRI CD)'}
+          >
+            <span className="hidden xl:inline">{lang === 'id' ? 'Folder' : 'Folder'}</span>
+            <span className="xl:hidden text-[11px]">📁</span>
           </button>
           <input
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".dcm,.dicom,application/dicom"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                onUploadDicomFiles(e.target.files)
+                e.target.value = ''
+              }
+            }}
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {

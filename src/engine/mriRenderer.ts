@@ -119,7 +119,7 @@ export interface RenderViewportOptions {
   flowOffsetCmS: number
 }
 
-/** Render real parsed DICOM image onto canvas */
+/** Render real parsed DICOM image onto canvas preserving aspect ratio and MONOCHROME1 polarity */
 export function renderDicomImageToCanvas(
   ctx: CanvasRenderingContext2D,
   img: ParsedDicomImage,
@@ -142,7 +142,8 @@ export function renderDicomImageToCanvas(
   const low = wc - ww / 2
 
   for (let i = 0; i < img.pixelData.length; i++) {
-    const norm = Math.max(0, Math.min(1, (img.pixelData[i] - low) / ww))
+    let norm = Math.max(0, Math.min(1, (img.pixelData[i] - low) / ww))
+    if (img.invert) norm = 1 - norm
     const [r, g, b] = sampleColormap(colorLut, norm)
     const idx = i * 4
     data[idx] = r
@@ -155,7 +156,16 @@ export function renderDicomImageToCanvas(
   ctx.fillStyle = '#040608'
   ctx.fillRect(0, 0, canvasW, canvasH)
   ctx.imageSmoothingEnabled = true
-  ctx.drawImage(off, 0, 0, canvasW, canvasH)
+
+  // Preserve physical pixel aspect ratio centered inside canvas
+  const physW = img.columns * (img.pixelSpacingMm[1] || 1)
+  const physH = img.rows * (img.pixelSpacingMm[0] || 1)
+  const scale = Math.min(canvasW / Math.max(1, physW), canvasH / Math.max(1, physH))
+  const drawW = physW * scale
+  const drawH = physH * scale
+  const dx = (canvasW - drawW) / 2
+  const dy = (canvasH - drawH) / 2
+  ctx.drawImage(off, dx, dy, drawW, drawH)
 }
 
 /**
@@ -171,18 +181,26 @@ export function renderCmrFrame(
 ) {
   const { cmrCase, series, sliceIndex, phase, windowWidth, windowCenter, colorLut, showColorOverlay, lgeAlgo, antiAliasingEnabled } = opts
 
-  // If real DICOM series is loaded, render actual DICOM pixels!
+  // If real DICOM series is loaded, render actual DICOM pixels using accurate 2D [slice][phase] grid!
   if (series.isRealDicom && series.dicomImages && series.dicomImages.length > 0) {
-    const total = series.dicomImages.length
-    const imgIdx = Math.min(total - 1, Math.max(0, (sliceIndex * Math.max(1, series.phaseCount) + phase) % total))
+    let targetImg: ParsedDicomImage | undefined
+    if (series.dicomGrid && series.dicomGrid.length > 0) {
+      const sRow = series.dicomGrid[Math.min(series.dicomGrid.length - 1, Math.max(0, sliceIndex))]
+      targetImg = sRow[phase % sRow.length]
+    }
+    if (!targetImg) {
+      const total = series.dicomImages.length
+      const imgIdx = Math.min(total - 1, Math.max(0, (sliceIndex * Math.max(1, series.phaseCount) + phase) % total))
+      targetImg = series.dicomImages[imgIdx]
+    }
     renderDicomImageToCanvas(
       ctx,
-      series.dicomImages[imgIdx],
+      targetImg,
       width,
       height,
       windowWidth,
       windowCenter,
-      series.type === 'T1_MAP' || series.type === 'T2_MAP' || series.type === 'T2_STAR' ? colorLut : 'grayscale'
+      showColorOverlay && (series.type === 'T1_MAP' || series.type === 'T2_MAP' || series.type === 'T2_STAR') ? colorLut : 'grayscale'
     )
     return
   }
