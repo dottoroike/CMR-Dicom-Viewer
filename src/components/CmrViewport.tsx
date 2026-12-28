@@ -204,8 +204,17 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       ? activeSeries.contours
       : cmrCase.saxContours
 
+  const edPhaseIdx = cmrCase.edPhase % seriesPhaseCount
+  const esPhaseIdx = cmrCase.esPhase % seriesPhaseCount
+  const cyclicPhaseDist = (a: number, b: number) =>
+    Math.min((a - b + seriesPhaseCount) % seriesPhaseCount, (b - a + seriesPhaseCount) % seriesPhaseCount)
+
   const editingTargetPhase: 'ed' | 'es' =
-    activeSeries.type === 'SAX_CINE' && Math.abs(displayPhase - cmrCase.esPhase) <= 4 ? 'es' : 'ed'
+    activeSeries.type === 'SAX_CINE' &&
+    cyclicPhaseDist(displayPhase, esPhaseIdx) < cyclicPhaseDist(displayPhase, edPhaseIdx)
+      ? 'es'
+      : 'ed'
+  const editingPhaseIdx = editingTargetPhase === 'es' ? esPhaseIdx : edPhaseIdx
 
   const clampedSlice = Math.max(0, Math.min(activeContourStack.length - 1, sliceIndex))
   const currentSliceObj = activeContourStack[clampedSlice]
@@ -707,9 +716,16 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       return
     }
 
+    const snapToEditablePhase = () => {
+      if (isPlaying) onTogglePlay()
+      if (activeSeries.type === 'SAX_CINE' && displayPhase !== editingPhaseIdx) {
+        onPhaseChange(editingPhaseIdx)
+      }
+    }
+
     // 1-Click RV Smart Region-Grow tool: Click inside RV blood pool -> 2D flood-fill + trabeculation bridge!
     if (tool === 'seed_rv' && isSaxSeries && activeSeries.type === 'SAX_CINE') {
-      if (isPlaying) onTogglePlay()
+      snapToEditablePhase()
       onSeedRvCenter(clampedSlice, editingTargetPhase, pt)
       setTool('contour_rv_endo')
       return
@@ -731,7 +747,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
         const hit = findNearestContourHandle(currentContours, pt, 0.062 / Math.sqrt(zoom), allowedKeys)
         if (hit) {
-          if (isPlaying) onTogglePlay()
+          snapToEditablePhase()
           onBeginContourEdit()
           // Auto-switch active contour pill if user grabbed another contour's dot!
           if (hit.contourKey !== activeContourKey) {
@@ -759,7 +775,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
       // Mode 2: cvi42 Clay Nudge Brush (pushes contour rim smoothly like modeling clay!)
       if (editMode === 'nudge') {
-        if (isPlaying) onTogglePlay()
+        snapToEditablePhase()
         onBeginContourEdit()
         const targetPts = currentSliceObj[editingTargetPhase][activeContourKey]
         const nudged = applyBrushNudge(targetPts, pt, brushRadiusNorm)
@@ -780,7 +796,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
       // Mode 3 & 4: Arsiran Paint (+) / Erase (-) Brush! Works even from empty RV contour!
       if (editMode === 'paint_add' || editMode === 'paint_erase') {
-        if (isPlaying) onTogglePlay()
+        snapToEditablePhase()
         setActiveStroke([pt])
         setDragState({
           mode: 'paint',
@@ -796,7 +812,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
       // Mode 5: Freehand Draw / Partial Redraw (auto-splices partial arc or replaces full loop!)
       if (editMode === 'freehand') {
-        if (isPlaying) onTogglePlay()
+        snapToEditablePhase()
         setActiveStroke([pt])
         setDragState({
           mode: 'freehand',
@@ -916,7 +932,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       setActiveStroke([])
     }
 
-    if (dragState.mode === 'freehand' && dragState.contourKey && activeStroke.length >= 4) {
+    if (dragState.mode === 'freehand' && dragState.contourKey && activeStroke.length >= 3) {
       const basePts = currentSliceObj[editingTargetPhase][dragState.contourKey]
       const nextPts = applyFreehandRedraw(basePts, activeStroke, 18)
       onReplaceContour(clampedSlice, editingTargetPhase, dragState.contourKey, nextPts, true)

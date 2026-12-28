@@ -59,6 +59,89 @@ export function signedPolygonArea(pts: Point2D[]): number {
   return sum * 0.5
 }
 
+/**
+ * Ensure strictly clockwise winding order (in canvas coords where +y is down) and rotate starting
+ * index so vertex 0 is always closest to 12 o'clock (topmost relative to centroid).
+ * Prevents contour twisting or septum overlap when interpolating ED <-> ES phases!
+ */
+export function normalizeContourOrientation(pts: Point2D[]): Point2D[] {
+  if (pts.length < 3) return pts
+  // In screen coordinates (+x right, +y down), positive shoelace area = clockwise
+  const ordered = signedPolygonArea(pts) < 0 ? [...pts].reverse() : [...pts]
+  let topIdx = 0
+  let minY = Infinity
+  for (let i = 0; i < ordered.length; i++) {
+    if (ordered[i].y < minY) {
+      minY = ordered[i].y
+      topIdx = i
+    }
+  }
+  if (topIdx === 0) return ordered
+  return [...ordered.slice(topIdx), ...ordered.slice(0, topIdx)]
+}
+
+/**
+ * Push any RV contour vertex that drifted inside LV Epicardium (e.g. from curve smoothing)
+ * cleanly outward so RV contour NEVER overlaps LV myocardium!
+ */
+export function enforceOutsidePolygon(
+  rvPts: Point2D[],
+  lvEpiPts: Point2D[],
+  minGapNorm = 0.005
+): Point2D[] {
+  if (rvPts.length < 3 || lvEpiPts.length < 3) return rvPts
+  const lvCx = lvEpiPts.reduce((a, p) => a + p.x, 0) / lvEpiPts.length
+  const lvCy = lvEpiPts.reduce((a, p) => a + p.y, 0) / lvEpiPts.length
+
+  // Precompute angular radius profile of LV Epi (72 bins = 5 deg resolution)
+  const bins = 72
+  const lvMaxR = new Float32Array(bins)
+  for (const p of lvEpiPts) {
+    const ang = ((Math.atan2(p.y - lvCy, p.x - lvCx) * 180) / Math.PI + 360) % 360
+    const b = Math.floor((ang / 360) * bins) % bins
+    const r = Math.hypot(p.x - lvCx, p.y - lvCy)
+    if (r > lvMaxR[b]) lvMaxR[b] = r
+  }
+  // Fill any empty angular bins by linear interpolation from neighbors
+  for (let b = 0; b < bins; b++) {
+    if (lvMaxR[b] === 0) {
+      let prev = b
+      let next = b
+      for (let k = 1; k < bins; k++) {
+        if (lvMaxR[(b - k + bins) % bins] > 0) {
+          prev = (b - k + bins) % bins
+          break
+        }
+      }
+      for (let k = 1; k < bins; k++) {
+        if (lvMaxR[(b + k) % bins] > 0) {
+          next = (b + k) % bins
+          break
+        }
+      }
+      lvMaxR[b] = 0.5 * (lvMaxR[prev] + lvMaxR[next])
+    }
+  }
+
+  return rvPts.map((p) => {
+    const dx = p.x - lvCx
+    const dy = p.y - lvCy
+    const r = Math.hypot(dx, dy)
+    if (r < 1e-6) return p
+    const ang = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360
+    const b = Math.floor((ang / 360) * bins) % bins
+    const minAllowedR = lvMaxR[b] + minGapNorm
+    if (r < minAllowedR || isPointInPolygon(p, lvEpiPts)) {
+      const targetR = Math.max(r, minAllowedR)
+      return clampPt({
+        x: lvCx + (dx / r) * targetR,
+        y: lvCy + (dy / r) * targetR,
+      })
+    }
+    return p
+  })
+}
+
 /** Smooth a closed polygon with gentle area preservation (silky cvi42 curves without shrinking) */
 export function smoothClosedPolygon(pts: Point2D[], iterations = 2): Point2D[] {
   if (pts.length < 4) return pts
@@ -95,7 +178,7 @@ export function smoothClosedPolygon(pts: Point2D[], iterations = 2): Point2D[] {
   } else {
     curr = curr.map(clampPt)
   }
-  return curr
+  return normalizeContourOrientation(curr)
 }
 
 /**

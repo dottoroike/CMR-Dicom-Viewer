@@ -7,9 +7,11 @@ import type {
   SlicePhaseContours,
 } from '../types/cmr'
 import {
+  enforceOutsidePolygon,
   extractContourFromBinaryMask,
   morphCloseMask,
   rasterizePolygonToMask,
+  resampleClosedPolygon,
 } from './contourEditor'
 
 /** Bilinear pixel sample in normalized image coordinates (0..1) */
@@ -403,53 +405,52 @@ export function segmentSliceFromLvSeed(
     })
   }
 
-  // Smart RV Auto-Segmentation: 2D Blood-Pool Region-Growing + LV Septal Fence + Trabeculation-Bridging Closing!
+  // Smart RV Auto-Segmentation: Pre-Bridged 2D Blood-Pool Region-Growing + LV Septal Fence + Zero-Overlap!
   const smartRv = segmentRvFromBloodPool(img, lvEpi, seed, isSystole, undefined, bloodRef)
   let rvEndo: Point2D[] = smartRv
 
-  // Fallback septal-hugging crescent ONLY if BFS returned empty yet clear RV blood pool exists adjacent to septum
+  // Fallback septal-hugging crescent ONLY if BFS returned empty yet clear bright RV blood exists adjacent to septum
   if (rvEndo.length < 6) {
-    let septalBloodHits = 0
-    for (let deg = 135; deg <= 225; deg += 15) {
-      const rad = (deg * Math.PI) / 180
+    const candidateAngles = [132, 148, 164, 180, 196, 212, 228, 244, 260, 276]
+    const epiRadiusAtDeg = (deg: number) => {
       const idx = Math.round(((deg % 360) / 360) * nRays) % nRays
-      const rTest = (smoothEpiMm[idx] ?? 30) + 10
-      const v = normVal(seed.x + Math.cos(rad) * rTest * mmToNormX, seed.y + Math.sin(rad) * rTest * mmToNormY)
-      if (v > bloodRef * 0.5 && v < 0.93) septalBloodHits++
+      return smoothEpiMm[idx] ?? 30
     }
-    if (septalBloodHits >= 3) {
-      const rvAnglesDeg = [118, 136, 154, 172, 190, 208, 226, 244]
-      const epiRadiusAtDeg = (deg: number) => {
-        const idx = Math.round(((deg % 360) / 360) * nRays) % nRays
-        return smoothEpiMm[idx] ?? 30
-      }
+    // Keep only contiguous angles that actually contain bright RV blood (prevents dropping into dark liver!)
+    const activeAngles = candidateAngles.filter((deg) => {
+      const rad = (deg * Math.PI) / 180
+      const rTest = epiRadiusAtDeg(deg) + 9
+      const v = normVal(seed.x + Math.cos(rad) * rTest * mmToNormX, seed.y + Math.sin(rad) * rTest * mmToNormY)
+      return v > bloodRef * 0.46 && v < 0.94
+    })
+    if (activeAngles.length >= 3) {
       const rvInnerPts: Point2D[] = []
       const rawRvWidthsMm: number[] = []
-      const maxAllowedRvMm = isSystole ? 23 : 33
+      const maxAllowedRvMm = isSystole ? 25 : 36
       const minRvMm = isSystole ? 7 : 10
 
-      for (let k = 0; k < rvAnglesDeg.length; k++) {
-        const deg = rvAnglesDeg[k]
+      for (let k = 0; k < activeAngles.length; k++) {
+        const deg = activeAngles[k]
         const rad = (deg * Math.PI) / 180
         const cos = Math.cos(rad)
         const sin = Math.sin(rad)
         const rEpi = epiRadiusAtDeg(deg)
-        const tipWeight = Math.sin(((k + 0.5) / rvAnglesDeg.length) * Math.PI)
-        const innerR = rEpi + 1.8
+        const tipWeight = Math.sin(((k + 0.5) / activeAngles.length) * Math.PI)
+        const innerR = rEpi + 2.2
         rvInnerPts.push({
           x: Number(Math.max(0.03, Math.min(0.97, seed.x + cos * innerR * mmToNormX)).toFixed(4)),
           y: Number(Math.max(0.03, Math.min(0.97, seed.y + sin * innerR * mmToNormY)).toFixed(4)),
         })
         const maxRayMm = Math.max(minRvMm, maxAllowedRvMm * (0.45 + 0.55 * tipWeight))
-        let detectedWidthMm = maxRayMm * 0.64
+        let detectedWidthMm = maxRayMm * 0.62
         let seenBlood = false
         for (let wMm = 4; wMm <= maxRayMm; wMm += 2.0) {
           const rTest = innerR + wMm
           const v = normVal(seed.x + cos * rTest * mmToNormX, seed.y + sin * rTest * mmToNormY)
-          if (v > bloodRef * 0.45 && v < 0.93) {
+          if (v > bloodRef * 0.46 && v < 0.94) {
             seenBlood = true
             detectedWidthMm = wMm
-          } else if (seenBlood && (v < bloodRef * 0.34 || v >= 0.94)) {
+          } else if (seenBlood && (v < bloodRef * 0.36 || v >= 0.945)) {
             detectedWidthMm = Math.max(minRvMm * tipWeight, wMm - 1.5)
             break
           }
@@ -462,16 +463,16 @@ export function segmentSliceFromLvSeed(
         return 0.25 * prev + 0.5 * w + 0.25 * next
       })
       const rvOuterPts: Point2D[] = []
-      for (let k = rvAnglesDeg.length - 1; k >= 0; k--) {
-        const deg = rvAnglesDeg[k]
+      for (let k = activeAngles.length - 1; k >= 0; k--) {
+        const deg = activeAngles[k]
         const rad = (deg * Math.PI) / 180
-        const rOuter = epiRadiusAtDeg(deg) + 1.8 + smoothRvWidths[k]
+        const rOuter = epiRadiusAtDeg(deg) + 2.2 + smoothRvWidths[k]
         rvOuterPts.push({
           x: Number(Math.max(0.03, Math.min(0.97, seed.x + Math.cos(rad) * rOuter * mmToNormX)).toFixed(4)),
           y: Number(Math.max(0.03, Math.min(0.97, seed.y + Math.sin(rad) * rOuter * mmToNormY)).toFixed(4)),
         })
       }
-      rvEndo = [...rvInnerPts, ...rvOuterPts]
+      rvEndo = enforceOutsidePolygon(resampleClosedPolygon([...rvInnerPts, ...rvOuterPts], 18), lvEpi, 0.005)
     }
   }
 
@@ -479,12 +480,13 @@ export function segmentSliceFromLvSeed(
 }
 
 /**
- * Smart 2D Blood-Pool RV Auto-Segmentation & 1-Click RV Seed Tracker:
+ * Smart 2D Blood-Pool RV Auto-Segmentation & 1-Click RV Seed Tracker (v2 — Trabeculation Pre-Bridged!):
  * 1. Builds a hard LV Epicardial septal fence so RV NEVER crosses into LV myocardium.
- * 2. Dynamically discovers RV blood-pool orientation around the septum (or uses 1-click manualRvSeed).
- * 3. Runs anatomically fenced 2D connected BFS flood-fill (stops at thin dark RV free wall & rejects bright chest fat).
- * 4. Bridges coarse RV trabeculations & moderator band via morphological closing + interior hole fill (SCMR compliant!).
- * 5. Returns [] cleanly on apical slices past the RV tip instead of hallucinating a false RV contour.
+ * 2. Scans the full inferior-to-anterior RVOT sector (120°..298° — 8 o'clock to 12:30 o'clock!) so basal RVOT
+ *    horns are completely captured while dark liver (6–8 o'clock) and dark lung (1–3 o'clock) are cleanly rejected.
+ * 3. Pre-bridges dark septomarginal trabeculation bands via morphological closing BEFORE connected-component BFS
+ *    so trabeculations never cut the RV blood pool in half!
+ * 4. Enforces strict non-overlap with LV Epicardium (`enforceOutsidePolygon`) + clockwise 12-o'clock alignment.
  */
 export function segmentRvFromBloodPool(
   img: ParsedDicomImage,
@@ -535,7 +537,7 @@ export function segmentRvFromBloodPool(
       ? lvEpi.reduce((acc, p) => acc + Math.hypot((p.x - lvCenter.x) * fovXMm, (p.y - lvCenter.y) * fovYMm), 0) / lvEpi.length
       : 32
 
-  // Determine reference blood intensity
+  // Determine reference LV blood intensity
   let bloodRef = lvBloodRef ?? 0
   if (bloodRef <= 0.1) {
     const samples: number[] = []
@@ -548,12 +550,11 @@ export function segmentRvFromBloodPool(
     bloodRef = Math.max(0.35, samples[Math.floor(samples.length * 0.7)] ?? 0.62)
   }
 
-  // Step 1: Locate RV blood-pool seed (manual 1-click OR dynamic anatomical discovery around septum!)
+  // Step 1: Locate primary RV blood-pool seed (manual 1-click OR dynamic discovery across 122°..294°!)
   let rvSeed: Point2D | null = manualRvSeed ?? null
   let rvBloodRef = bloodRef
 
   if (rvSeed) {
-    // Sample actual blood brightness right at the user's clicked RV point!
     const localSamples: number[] = []
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
@@ -563,13 +564,13 @@ export function segmentRvFromBloodPool(
     localSamples.sort((a, b) => a - b)
     rvBloodRef = Math.max(0.32, localSamples[Math.floor(localSamples.length * 0.65)] ?? bloodRef)
   } else {
-    // Dynamic scan across 105°..265° outside LV Epi (handles vertical, horizontal & rotated hearts!)
+    // Scan full anatomical RV crescent + anterior RVOT sector (122° = ~8 o'clock -> 294° = ~12:30 o'clock!)
     let bestSeedScore = 0
-    for (let deg = 105; deg <= 265; deg += 10) {
+    for (let deg = 122; deg <= 294; deg += 10) {
       const rad = (deg * Math.PI) / 180
       const cos = Math.cos(rad)
       const sin = Math.sin(rad)
-      for (let offsetMm = 6; offsetMm <= 22; offsetMm += 4) {
+      for (let offsetMm = 6; offsetMm <= 24; offsetMm += 4) {
         const rMm = lvEpiRadiusMm + offsetMm
         const cx = lvCenter.x + cos * rMm * mmToNormX
         const cy = lvCenter.y + sin * rMm * mmToNormY
@@ -578,20 +579,19 @@ export function segmentRvFromBloodPool(
         const gy = Math.min(gridSize - 1, Math.max(0, Math.floor(cy * gridSize)))
         if (lvForbidden[gy * gridSize + gx]) continue
 
-        // Measure 5-point local bright blood cluster
         const vC = normVal(cx, cy)
-        if (vC < bloodRef * 0.5 || vC > 0.94) continue
+        if (vC < bloodRef * 0.50 || vC > 0.94) continue
         const v1 = normVal(cx + 3 * mmToNormX, cy)
         const v2 = normVal(cx - 3 * mmToNormX, cy)
         const v3 = normVal(cx, cy + 3 * mmToNormY)
         const v4 = normVal(cx, cy - 3 * mmToNormY)
         const meanLocal = (vC + v1 + v2 + v3 + v4) / 5
-        if (meanLocal < bloodRef * 0.46 || meanLocal > 0.93) continue
+        if (meanLocal < bloodRef * 0.48 || meanLocal > 0.93) continue
 
-        // Prefer points close to LV blood intensity, hugging the mid-septum (~180°), close to septum
-        const bloodMatch = 1 - Math.min(1, Math.abs(meanLocal - bloodRef * 0.9) / 0.5)
-        const anglePrior = 0.65 + 0.35 * Math.cos(((deg - 185) * Math.PI) / 180)
-        const proxPrior = 1 - (offsetMm - 6) / 30
+        // Prefer bright blood matching LV cavity, centered along septal-anterior RV (~205° = ~10 o'clock!)
+        const bloodMatch = 1 - Math.min(1, Math.abs(meanLocal - bloodRef * 0.92) / 0.48)
+        const anglePrior = 0.65 + 0.35 * Math.cos(((deg - 205) * Math.PI) / 180)
+        const proxPrior = 1 - (offsetMm - 6) / 34
         const score = meanLocal * bloodMatch * anglePrior * proxPrior
         if (score > bestSeedScore) {
           bestSeedScore = score
@@ -603,84 +603,109 @@ export function segmentRvFromBloodPool(
     if (!rvSeed || bestSeedScore < 0.16) return []
   }
 
-  // Step 2: Anatomically fenced 2D Connected Blood-Pool BFS
   const seedGx = Math.min(gridSize - 2, Math.max(1, Math.floor(rvSeed.x * gridSize)))
   const seedGy = Math.min(gridSize - 2, Math.max(1, Math.floor(rvSeed.y * gridSize)))
   if (lvForbidden[seedGy * gridSize + seedGx]) return []
 
-  const rvSeedAngle = Math.atan2((rvSeed.y - lvCenter.y) * fovYMm, (rvSeed.x - lvCenter.x) * fovXMm)
-  const lowThresh = Math.max(0.24, rvBloodRef * (manualRvSeed ? 0.44 : 0.50))
-  const highThresh = 0.955
-  const maxSpreadMm = manualRvSeed ? 50 : isSystole ? 28 : 38
-  const maxFromLvMm = lvEpiRadiusMm + (manualRvSeed ? 48 : isSystole ? 25 : 35)
-  const maxAngleRad = (manualRvSeed ? 110 : 88) * (Math.PI / 180)
+  // Step 2: Build bright RV blood-pool candidate mask inside physiological RV envelope (including anterior RVOT!)
+  const lowThresh = Math.max(0.24, rvBloodRef * (manualRvSeed ? 0.45 : 0.50))
+  const highThresh = 0.945
+  const maxFromLvMm = lvEpiRadiusMm + (manualRvSeed ? 56 : isSystole ? 32 : 44)
+  // Full RV crescent from inferior corner (8 o'clock) to anterior RVOT (12:30 o'clock) spans ~75-90 mm!
+  const maxSpreadMm = manualRvSeed ? 95 : isSystole ? 68 : 88
 
-  // Pre-sample intensity on grid only as visited (fast lazy cache)
-  const mask = new Uint8Array(gridSize * gridSize)
+  const rvSeedDeg = ((Math.atan2((rvSeed.y - lvCenter.y) * fovYMm, (rvSeed.x - lvCenter.x) * fovXMm) * 180) / Math.PI + 360) % 360
+  const sectorMinDeg = manualRvSeed ? rvSeedDeg - 115 : 122
+  const sectorMaxDeg = manualRvSeed ? rvSeedDeg + 115 : 298
+
+  const inAngularSector = (deg: number): boolean => {
+    if (!manualRvSeed) {
+      return deg >= sectorMinDeg && deg <= sectorMaxDeg
+    }
+    let diff = Math.abs(deg - rvSeedDeg)
+    if (diff > 180) diff = 360 - diff
+    return diff <= 115
+  }
+
+  const candidateMask = new Uint8Array(gridSize * gridSize)
+  const boundMinX = Math.max(1, Math.floor((lvCenter.x - maxFromLvMm * mmToNormX) * gridSize))
+  const boundMaxX = Math.min(gridSize - 2, Math.ceil((lvCenter.x + maxFromLvMm * mmToNormX) * gridSize))
+  const boundMinY = Math.max(1, Math.floor((lvCenter.y - maxFromLvMm * mmToNormY) * gridSize))
+  const boundMaxY = Math.min(gridSize - 2, Math.ceil((lvCenter.y + maxFromLvMm * mmToNormY) * gridSize))
+
+  for (let gy = boundMinY; gy <= boundMaxY; gy++) {
+    const py = (gy + 0.5) / gridSize
+    const dyLvMm = (py - lvCenter.y) * fovYMm
+    const row = gy * gridSize
+    for (let gx = boundMinX; gx <= boundMaxX; gx++) {
+      const idx = row + gx
+      if (lvForbidden[idx]) continue
+      const px = (gx + 0.5) / gridSize
+      const dxLvMm = (px - lvCenter.x) * fovXMm
+      const distLvMm = Math.hypot(dxLvMm, dyLvMm)
+      if (distLvMm > maxFromLvMm) continue
+      const deg = ((Math.atan2(dyLvMm, dxLvMm) * 180) / Math.PI + 360) % 360
+      if (!inAngularSector(deg)) continue
+
+      const distSeedMm = Math.hypot((px - rvSeed.x) * fovXMm, (py - rvSeed.y) * fovYMm)
+      if (distSeedMm > maxSpreadMm) continue
+
+      const val = normVal(px, py)
+      if (val >= lowThresh && val <= highThresh) {
+        candidateMask[idx] = 1
+      }
+    }
+  }
+  candidateMask[seedGy * gridSize + seedGx] = 1
+
+  // Step 3: PRE-BRIDGE dark trabeculations & horizontal moderator band BEFORE connected-component BFS!
+  // This fuses the inferior RV lobe and superior/anterior RVOT lobe into ONE single connected cavity!
+  const bridged = morphCloseMask(candidateMask, gridSize, gridSize, 2)
+  for (let i = 0; i < bridged.length; i++) {
+    if (lvForbidden[i]) bridged[i] = 0
+  }
+
+  // Step 4: Connected-Component BFS starting from rvSeed inside the trabeculation-bridged blood pool!
+  const rvMask = new Uint8Array(gridSize * gridSize)
   const visited = new Uint8Array(gridSize * gridSize)
   const queue = new Int32Array(gridSize * gridSize)
   let head = 0
   let tail = 0
-
   const startIdx = seedGy * gridSize + seedGx
   visited[startIdx] = 1
-  mask[startIdx] = 1
+  rvMask[startIdx] = 1
   queue[tail++] = startIdx
 
   const dirs = [-1, 1, -gridSize, gridSize]
+  let fgPixels = 0
   while (head < tail) {
     const idx = queue[head++]
+    fgPixels++
     const gx = idx % gridSize
     const gy = (idx - gx) / gridSize
-
     for (let d = 0; d < 4; d++) {
       const nIdx = idx + dirs[d]
       const nx = nIdx % gridSize
       const ny = (nIdx - nx) / gridSize
       if (nx <= 1 || nx >= gridSize - 2 || ny <= 1 || ny >= gridSize - 2) continue
       if (Math.abs(nx - gx) + Math.abs(ny - gy) !== 1) continue
-      if (visited[nIdx] || lvForbidden[nIdx]) continue
+      if (visited[nIdx] || !bridged[nIdx] || lvForbidden[nIdx]) continue
       visited[nIdx] = 1
-
-      const px = (nx + 0.5) / gridSize
-      const py = (ny + 0.5) / gridSize
-
-      // Anatomical distance & angular fences (prevent leaking into chest wall fat / descending aorta!)
-      const distSeedMm = Math.hypot((px - rvSeed.x) * fovXMm, (py - rvSeed.y) * fovYMm)
-      if (distSeedMm > maxSpreadMm) continue
-      const dxLvMm = (px - lvCenter.x) * fovXMm
-      const dyLvMm = (py - lvCenter.y) * fovYMm
-      const distLvMm = Math.hypot(dxLvMm, dyLvMm)
-      if (distLvMm > maxFromLvMm) continue
-
-      let angDiff = Math.abs(Math.atan2(dyLvMm, dxLvMm) - rvSeedAngle)
-      if (angDiff > Math.PI) angDiff = Math.PI * 2 - angDiff
-      if (angDiff > maxAngleRad) continue
-
-      const val = normVal(px, py)
-      if (val >= lowThresh && val <= highThresh) {
-        mask[nIdx] = 1
-        queue[tail++] = nIdx
-      }
+      rvMask[nIdx] = 1
+      queue[tail++] = nIdx
     }
   }
 
-  // Step 3: Bridge coarse RV trabeculations & moderator band (morphological closing + keep LV fence intact!)
-  const closed = morphCloseMask(mask, gridSize, gridSize, 2)
-  let fgPixels = 0
-  for (let i = 0; i < closed.length; i++) {
-    if (lvForbidden[i]) closed[i] = 0
-    if (closed[i]) fgPixels++
-  }
-
-  // Compute physical area (cm²) to reject tiny apical noise specks or runaway chest-wall leaks
+  // Physical area sanity check (cm²): allow large basal RV+RVOT cross-sections (up to ~65 cm²), reject noise specks
   const cellAreaCm2 = ((fovXMm / gridSize) * (fovYMm / gridSize)) / 100
   const areaCm2 = fgPixels * cellAreaCm2
   const minAreaCm2 = manualRvSeed ? 0.5 : 1.8
-  const maxAreaCm2 = manualRvSeed ? 45 : 32
+  const maxAreaCm2 = manualRvSeed ? 85 : 68
   if (areaCm2 < minAreaCm2 || areaCm2 > maxAreaCm2) return []
 
-  return extractContourFromBinaryMask(closed, gridSize, gridSize, 18)
+  // Extract clockwise-aligned 18-pt contour & strictly enforce ZERO overlap with green LV Epicardium!
+  const contour = extractContourFromBinaryMask(rvMask, gridSize, gridSize, 18)
+  return enforceOutsidePolygon(contour, lvEpi, 0.005)
 }
 
 /**

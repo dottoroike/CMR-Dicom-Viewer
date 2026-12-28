@@ -8,6 +8,11 @@ import type {
   SeriesType,
   SliceContours,
 } from '../types/cmr'
+import {
+  enforceOutsidePolygon,
+  normalizeContourOrientation,
+  resampleClosedPolygon,
+} from './contourEditor'
 
 /** Medical Lookup Table (LUT) RGB mapper for T1/T2/T2* parametric maps (t in 0..1) */
 export function sampleColormap(lut: ColorLut, tRaw: number): [number, number, number] {
@@ -53,20 +58,28 @@ export function interpolatePhaseContours(
     systoleWeight = Math.max(0, 1 - (0.78 * (1 - Math.exp(-4.2 * t)) + 0.22 * Math.pow(t, 3.2)))
   }
 
-  const lerpList = (a: Point2D[], b: Point2D[]) =>
-    a.map((pt, i) => {
+  const lerpList = (aRaw: Point2D[], bRaw: Point2D[]) => {
+    if (aRaw.length === 0 && bRaw.length === 0) return []
+    if (aRaw.length === 0) return systoleWeight > 0.5 ? bRaw : []
+    if (bRaw.length === 0) return systoleWeight < 0.5 ? aRaw : []
+    const a = aRaw.length >= 3 ? normalizeContourOrientation(aRaw) : aRaw
+    const bNorm = bRaw.length >= 3 ? normalizeContourOrientation(bRaw) : bRaw
+    const b = bNorm.length === a.length ? bNorm : resampleClosedPolygon(bNorm, a.length)
+    return a.map((pt, i) => {
       const target = b[i] ?? pt
       return {
         x: pt.x + (target.x - pt.x) * systoleWeight,
         y: pt.y + (target.y - pt.y) * systoleWeight,
       }
     })
-
-  return {
-    lvEndo: lerpList(ed.lvEndo, es.lvEndo),
-    lvEpi: lerpList(ed.lvEpi, es.lvEpi),
-    rvEndo: lerpList(ed.rvEndo, es.rvEndo),
   }
+
+  const lvEndo = lerpList(ed.lvEndo, es.lvEndo)
+  const lvEpi = lerpList(ed.lvEpi, es.lvEpi)
+  const rawRv = lerpList(ed.rvEndo, es.rvEndo)
+  const rvEndo = rawRv.length >= 3 && lvEpi.length >= 3 ? enforceOutsidePolygon(rawRv, lvEpi, 0.004) : rawRv
+
+  return { lvEndo, lvEpi, rvEndo }
 }
 
 export interface DisplayRect {
