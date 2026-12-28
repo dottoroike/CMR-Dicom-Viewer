@@ -23,6 +23,7 @@ import {
   loadDicomFilesToCase,
 } from './engine/dicomLoader'
 import {
+  buildSaxReferenceAxis,
   computeRealAhaSegmentsFromContours,
   extractRealPerfusionCurves,
   segmentRealDicomSaxStack,
@@ -280,7 +281,7 @@ export function App() {
     )
   }
 
-  // 1-Click LV Seed (cvi42 style!): Click center of LV -> re-segments entire active SAX or Perfusion/LGE stack smoothly!
+  // 1-Click LV Seed (cvi42 style!): Click center of LV -> re-segments active series & propagates 3D LV axis across study!
   const handleSeedLvCenter = (sIdx: number, seedPt: Point2D) => {
     setAiScanning(true)
     setTimeout(() => {
@@ -289,7 +290,7 @@ export function App() {
           if (c.id !== activeCase.id) return c
           if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
             if (activeSeries.type !== 'SAX_CINE') {
-              const staticContours = segmentStaticSaxSeries(activeSeries, seedPt, sIdx)
+              const staticContours = segmentStaticSaxSeries(activeSeries, seedPt, sIdx, null)
               const perfCurves =
                 activeSeries.type === 'PERFUSION'
                   ? extractRealPerfusionCurves(activeSeries, staticContours)
@@ -318,8 +319,20 @@ export function App() {
               activeSeries.fovMm,
               c.segments
             )
+            // Propagate updated 3D LV axis to all co-registered SAX MDE/T2/Perfusion series!
+            const saxRef = buildSaxReferenceAxis(activeSeries, seg.contours)
+            const propagatedSeries = c.series.map((s) => {
+              if (
+                s.isRealDicom &&
+                (s.type === 'LGE' || s.type === 'T1_MAP' || s.type === 'T2_MAP' || s.type === 'T2_STAR' || s.type === 'PERFUSION')
+              ) {
+                return { ...s, contours: segmentStaticSaxSeries(s, undefined, undefined, saxRef) }
+              }
+              return s
+            })
             return {
               ...c,
+              series: propagatedSeries,
               saxContours: seg.contours,
               edPhase: seg.edPhase,
               esPhase: seg.esPhase,
@@ -332,8 +345,8 @@ export function App() {
       setAiScanning(false)
       showToast(
         lang === 'id'
-          ? 'Pusat LV dikunci! Kontur telah diselaraskan di seluruh irisan seri aktif.'
-          : 'LV center locked! Smooth contours updated across the active series.'
+          ? 'Pusat LV dikunci & dipropagasi 3D ke seluruh seri SAX/MDE/T2/Perfusi!'
+          : 'LV center locked & 3D-propagated across SAX/MDE/T2/Perfusion!'
       )
     }, 350)
   }
@@ -362,7 +375,9 @@ export function App() {
           target?.isRealDicom &&
           (newType === 'PERFUSION' || newType === 'LGE' || newType === 'T1_MAP' || newType === 'T2_MAP' || newType === 'T2_STAR')
         ) {
-          const staticContours = segmentStaticSaxSeries(target)
+          const saxSer = nextSeries.find((s) => s.type === 'SAX_CINE')
+          const saxRef = saxSer ? buildSaxReferenceAxis(saxSer, c.saxContours) : null
+          const staticContours = segmentStaticSaxSeries(target, undefined, undefined, saxRef)
           return {
             ...c,
             series: nextSeries.map((s) => (s.id === seriesId ? { ...s, contours: staticContours } : s)),
@@ -378,7 +393,7 @@ export function App() {
     )
   }
 
-  // AI Auto-Contour button: runs full temporal-motion + dark-ring stack segmentation on real DICOMs!
+  // AI Auto-Contour button: runs full temporal-motion + dark-ring stack segmentation & 3D propagation!
   const handleRunAiAutoContour = () => {
     if (aiScanning) return
     setAiScanning(true)
@@ -388,7 +403,9 @@ export function App() {
           if (c.id !== activeCase.id) return c
           if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
             if (activeSeries.type !== 'SAX_CINE') {
-              const staticContours = segmentStaticSaxSeries(activeSeries)
+              const saxSer = c.series.find((s) => s.type === 'SAX_CINE')
+              const saxRef = saxSer ? buildSaxReferenceAxis(saxSer, c.saxContours) : null
+              const staticContours = segmentStaticSaxSeries(activeSeries, undefined, undefined, saxRef)
               return {
                 ...c,
                 series: c.series.map((s) =>
@@ -402,8 +419,16 @@ export function App() {
               activeSeries.fovMm,
               c.segments
             )
+            const saxRef = buildSaxReferenceAxis(activeSeries, seg.contours)
+            const propagatedSeries = c.series.map((s) =>
+              s.isRealDicom &&
+              (s.type === 'LGE' || s.type === 'T1_MAP' || s.type === 'T2_MAP' || s.type === 'T2_STAR' || s.type === 'PERFUSION')
+                ? { ...s, contours: segmentStaticSaxSeries(s, undefined, undefined, saxRef) }
+                : s
+            )
             return {
               ...c,
+              series: propagatedSeries,
               saxContours: seg.contours,
               edPhase: seg.edPhase,
               esPhase: seg.esPhase,

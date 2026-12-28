@@ -686,14 +686,261 @@ export function computeRealAhaSegmentsFromContours(
   })
 }
 
+export interface SaxAxisSample {
+  sliceLocation: number
+  worldCenterMm: [number, number, number] | null
+  normCenter: Point2D
+  endoRadiusMm: number
+  included: boolean
+}
+
+export interface SaxReferenceAxis {
+  samples: SaxAxisSample[]
+  midNormCenter: Point2D
+  midEndoRadiusMm: number
+}
+
+/** Convert normalized (0..1) image point to 3D DICOM patient coordinates (mm) via IPP + IOP */
+export function normalizedToWorld3D(img: ParsedDicomImage, pt: Point2D): [number, number, number] | null {
+  if (!img.ipp || !img.iop) return null
+  const [ox, oy, oz] = img.ipp
+  const [rx, ry, rz, cx, cy, cz] = img.iop
+  const rowSpacingY = img.pixelSpacingMm[0] || 1.35
+  const colSpacingX = img.pixelSpacingMm[1] || 1.35
+  const uMm = pt.x * img.columns * colSpacingX
+  const vMm = pt.y * img.rows * rowSpacingY
+  return [
+    ox + uMm * rx + vMm * cx,
+    oy + uMm * ry + vMm * cy,
+    oz + uMm * rz + vMm * cz,
+  ]
+}
+
+/** Project a 3D DICOM patient coordinate (mm) into a target slice's normalized (0..1) image space */
+export function world3DToNormalized(img: ParsedDicomImage, worldPt: [number, number, number]): Point2D | null {
+  if (!img.ipp || !img.iop) return null
+  const [ox, oy, oz] = img.ipp
+  const [rx, ry, rz, cx, cy, cz] = img.iop
+  const rowSpacingY = img.pixelSpacingMm[0] || 1.35
+  const colSpacingX = img.pixelSpacingMm[1] || 1.35
+  const dx = worldPt[0] - ox
+  const dy = worldPt[1] - oy
+  const dz = worldPt[2] - oz
+  const uMm = dx * rx + dy * ry + dz * rz
+  const vMm = dx * cx + dy * cy + dz * cz
+  const nx = uMm / Math.max(1, img.columns * colSpacingX)
+  const ny = vMm / Math.max(1, img.rows * rowSpacingY)
+  if (nx < 0.08 || nx > 0.92 || ny < 0.08 || ny > 0.92) return null
+  return { x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) }
+}
+
+/** Build the 3D patient-space LV axis from the segmented SAX Cine stack (Circle cvi42 co-registration!) */
+export function buildSaxReferenceAxis(
+  saxSeries: DicomSeries,
+  saxContours: SlicePhaseContours[]
+): SaxReferenceAxis | null {
+  const grid =
+    saxSeries.dicomGrid && saxSeries.dicomGrid.length > 0
+      ? saxSeries.dicomGrid
+      : (saxSeries.dicomImages ?? []).map((img) => [img])
+  if (grid.length === 0 || saxContours.length === 0) return null
+
+  const samples: SaxAxisSample[] = []
+  for (let i = 0; i < Math.min(grid.length, saxContours.length); i++) {
+    const img = grid[i][0]
+    const sc = saxContours[i]
+    const pts = sc.ed.lvEndo
+    if (!img || pts.length < 3) continue
+    const cx = pts.reduce((a, p) => a + p.x, 0) / pts.length
+    const cy = pts.reduce((a, p) => a + p.y, 0) / pts.length
+    const fovX = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
+    const fovY = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
+    const avgRMm =
+      pts.reduce((a, p) => a + Math.hypot((p.x - cx) * fovX, (p.y - cy) * fovY), 0) / pts.length
+
+    samples.push({
+      sliceLocation: img.sliceLocation,
+      worldCenterMm: normalizedToWorld3D(img, { x: cx, y: cy }),
+      normCenter: { x: Number(cx.toFixed(4)), y: Number(cy.toFixed(4)) },
+      endoRadiusMm: Math.max(11, Math.min(38, avgRMm)),
+      included: sc.included !== false,
+    })
+  }
+  if (samples.length === 0) return null
+  const mid = samples[Math.floor(samples.length / 2)]
+  return {
+    samples,
+    midNormCenter: mid.normCenter,
+    midEndoRadiusMm: mid.endoRadiusMm,
+  }
+}
+
+/** Check whether a slice uses Black-Blood contrast (dark LV cavity surrounded by bright gray myocardium, e.g. T2 SSFSE BB / STIR) */
+function isBlackBloodSlice(
+  series: DicomSeries,
+  img: ParsedDicomImage,
+  center: Point2D,
+  endoRadiusMm: number
+): boolean {
+  const name = `${series.title} ${series.protocol}`.toLowerCase()
+  if (/(\bbb\b|black\s*blood|ssfse|haste|\bstir\b|double\s*ir|triple\s*ir|\bdir\b|\btir\b|\bfse\b)/.test(name)) {
+    return true
+  }
+  // Also auto-detect empirically from pixel polarity at the 3D-projected LV center!
+  const fovX = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
+  const fovY = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
+  const ww = Math.max(1, img.windowWidth)
+  const low = img.windowCenter - ww / 2
+  const nv = (nx: number, ny: number) => {
+    let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+    if (img.invert) v = 1 - v
+    return v
+  }
+  let innerSum = 0
+  let ringSum = 0
+  for (let i = 0; i < 12; i++) {
+    const th = (i / 12) * Math.PI * 2
+    innerSum += nv(center.x + (Math.cos(th) * endoRadiusMm * 0.45) / fovX, center.y + (Math.sin(th) * endoRadiusMm * 0.45) / fovY)
+    ringSum += nv(center.x + (Math.cos(th) * (endoRadiusMm + 5)) / fovX, center.y + (Math.sin(th) * (endoRadiusMm + 5)) / fovY)
+  }
+  return innerSum / 12 < ringSum / 12 - 0.06
+}
+
 /**
- * Segment a non-cine SAX-plane series (REST/STRESS PERFUSION, LGE, T1/T2/T2* Maps) on its OWN slices & FOV!
- * Produces static contours (ed === es) so Perfusion wash-in frames (20+ sec) do not falsely shrink/contract.
+ * Dedicated Black-Blood (T2 SSFSE BB / STIR / DIR / HASTE) LV Endo & LV Epi Contour Tracker:
+ * LV Endocardium = BLACK cavity -> BRIGHT gray myocardium (positive radial gradient!)
+ * LV Epicardium  = BRIGHT gray myocardium -> DARK lung/fat-suppressed pericardium (negative radial gradient!)
+ */
+function segmentBlackBloodFromSeed(
+  img: ParsedDicomImage,
+  seed: Point2D,
+  estEndoMm: number
+): SliceContours {
+  const fovXMm = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
+  const fovYMm = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
+  const mmToNormX = 1 / fovXMm
+  const mmToNormY = 1 / fovYMm
+
+  const ww = Math.max(1, img.windowWidth)
+  const low = img.windowCenter - ww / 2
+  const normVal = (nx: number, ny: number) => {
+    let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+    if (img.invert) v = 1 - v
+    return v
+  }
+
+  // Refine center slightly within +-8mm around 3D-projected seed by finding the darkest cavity centroid surrounded by bright ring
+  let bestSeed = seed
+  let bestCScore = -Infinity
+  const stepN = 2.5 * mmToNormX
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -3; dx <= 3; dx++) {
+      const cx = seed.x + dx * stepN
+      const cy = seed.y + dy * stepN
+      let inner = 0
+      let ring = 0
+      for (let k = 0; k < 12; k++) {
+        const th = (k / 12) * Math.PI * 2
+        inner += normVal(cx + Math.cos(th) * estEndoMm * 0.55 * mmToNormX, cy + Math.sin(th) * estEndoMm * 0.55 * mmToNormY)
+        ring += normVal(cx + Math.cos(th) * (estEndoMm + 5.5) * mmToNormX, cy + Math.sin(th) * (estEndoMm + 5.5) * mmToNormY)
+      }
+      const sc = (ring - inner) / 12 - Math.hypot(dx, dy) * 0.015
+      if (sc > bestCScore) {
+        bestCScore = sc
+        bestSeed = { x: Number(cx.toFixed(4)), y: Number(cy.toFixed(4)) }
+      }
+    }
+  }
+
+  const nRays = 32
+  const nSteps = 22
+  const minEndoMm = Math.max(8, estEndoMm - 10)
+  const maxEndoMm = Math.min(40, estEndoMm + 11)
+  const stepMm = (maxEndoMm - minEndoMm) / (nSteps - 1)
+  const endoCost: number[][] = []
+
+  for (let i = 0; i < nRays; i++) {
+    const th = (i / nRays) * Math.PI * 2
+    const cos = Math.cos(th)
+    const sin = Math.sin(th)
+    const scores = new Array<number>(nSteps).fill(0)
+    for (let s = 0; s < nSteps; s++) {
+      const rMm = minEndoMm + s * stepMm
+      const vIn = normVal(bestSeed.x + cos * (rMm - 2.4) * mmToNormX, bestSeed.y + sin * (rMm - 2.4) * mmToNormY)
+      const vOut = normVal(bestSeed.x + cos * (rMm + 2.6) * mmToNormX, bestSeed.y + sin * (rMm + 2.6) * mmToNormY)
+      // Black-blood endo boundary: DARK inside -> BRIGHTER myocardium outside!
+      const rise = vOut - vIn
+      const priorR = Math.exp(-Math.pow((rMm - estEndoMm) / 7.5, 2))
+      scores[s] = rise * 2.4 + priorR * 0.65
+    }
+    endoCost.push(scores)
+  }
+
+  const endoPath = circularDynamicEdgePath(endoCost, 0.25)
+  const smoothEndoMm = smoothPolarRadii(
+    endoPath.map((idx) => minEndoMm + idx * stepMm),
+    3
+  )
+
+  const wallMinMm = 5.5
+  const wallMaxMm = 15.5
+  const wallSteps = 16
+  const wallStepMm = (wallMaxMm - wallMinMm) / (wallSteps - 1)
+  const epiCost: number[][] = []
+
+  for (let i = 0; i < nRays; i++) {
+    const th = (i / nRays) * Math.PI * 2
+    const cos = Math.cos(th)
+    const sin = Math.sin(th)
+    const rEndo = smoothEndoMm[i]
+    const scores = new Array<number>(wallSteps).fill(0)
+    for (let s = 0; s < wallSteps; s++) {
+      const wMm = wallMinMm + s * wallStepMm
+      const rEpi = rEndo + wMm
+      const vMyo = normVal(bestSeed.x + cos * (rEpi - 2.2) * mmToNormX, bestSeed.y + sin * (rEpi - 2.2) * mmToNormY)
+      const vOut = normVal(bestSeed.x + cos * (rEpi + 2.5) * mmToNormX, bestSeed.y + sin * (rEpi + 2.5) * mmToNormY)
+      // Black-blood epi boundary: BRIGHT gray myocardium -> DARK lung / RV black blood!
+      const drop = vMyo - vOut
+      const priorW = Math.exp(-Math.pow((wMm - 9.2) / 3.8, 2))
+      scores[s] = Math.max(0, drop) * 2.0 + priorW * 0.75
+    }
+    epiCost.push(scores)
+  }
+
+  const epiPath = circularDynamicEdgePath(epiCost, 0.28)
+  const smoothWallMm = smoothPolarRadii(
+    epiPath.map((idx) => wallMinMm + idx * wallStepMm),
+    2
+  )
+  const smoothEpiMm = smoothEndoMm.map((r, i) => r + Math.max(4.5, smoothWallMm[i]))
+
+  const lvEndo: Point2D[] = []
+  const lvEpi: Point2D[] = []
+  for (let k = 0; k < 16; k++) {
+    const i = k * 2
+    const th = (i / nRays) * Math.PI * 2
+    lvEndo.push({
+      x: Number(Math.max(0.03, Math.min(0.97, bestSeed.x + Math.cos(th) * smoothEndoMm[i] * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, bestSeed.y + Math.sin(th) * smoothEndoMm[i] * mmToNormY)).toFixed(4)),
+    })
+    lvEpi.push({
+      x: Number(Math.max(0.03, Math.min(0.97, bestSeed.x + Math.cos(th) * smoothEpiMm[i] * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, bestSeed.y + Math.sin(th) * smoothEpiMm[i] * mmToNormY)).toFixed(4)),
+    })
+  }
+
+  return { lvEndo, lvEpi, rvEndo: [] }
+}
+
+/**
+ * Segment a non-cine SAX-plane series (SA Stack MDE/LGE, Black-Blood T2, T1/T2/T2* Maps, REST/STRESS PERFUSION)
+ * using Circle cvi42-style 3D DICOM World Co-Registration from SAX Cine so contours NEVER jump to kidney, bowel, or chest fat!
  */
 export function segmentStaticSaxSeries(
   series: DicomSeries,
   manualSeed?: Point2D,
-  seedSliceIdx?: number
+  seedSliceIdx?: number,
+  saxRef?: SaxReferenceAxis | null
 ): SlicePhaseContours[] {
   const grid =
     series.dicomGrid && series.dicomGrid.length > 0
@@ -706,11 +953,9 @@ export function segmentStaticSaxSeries(
       ? Math.max(0, Math.min(nSlices - 1, seedSliceIdx))
       : Math.floor(nSlices / 2)
 
-  // Pick the highest-contrast frame in a Perfusion bolus arrival (middle/post-bolus frame!) or frame 0 for static maps
   const pickReferenceFrame = (frames: ParsedDicomImage[]): ParsedDicomImage => {
     if (frames.length <= 2) return frames[0]
     if (series.type === 'PERFUSION') {
-      // Pick frame around ~55% of wash-in where both LV blood pool & myocardium are enhanced and sharp
       let bestFrame = frames[Math.floor(frames.length * 0.55)]
       let bestSpread = -1
       for (let i = Math.floor(frames.length * 0.25); i < Math.min(frames.length, Math.floor(frames.length * 0.85)); i++) {
@@ -726,26 +971,82 @@ export function segmentStaticSaxSeries(
     return frames[0]
   }
 
+  // Helper: project closest 3D SAX Cine LV axis sample into target image slice!
+  const getCoRegisteredPrior = (refImg: ParsedDicomImage, sliceIdx: number): { center: Point2D; radiusMm: number; included: boolean } | null => {
+    if (!saxRef || saxRef.samples.length === 0) return null
+    // Find closest SAX Cine slice by sliceLocation
+    let closest = saxRef.samples[Math.min(saxRef.samples.length - 1, Math.round((sliceIdx / Math.max(1, nSlices - 1)) * (saxRef.samples.length - 1)))]
+    let bestDist = Infinity
+    for (const s of saxRef.samples) {
+      const d = Math.abs(s.sliceLocation - refImg.sliceLocation)
+      if (d < bestDist) {
+        bestDist = d
+        closest = s
+      }
+    }
+
+    // Prefer exact 3D IPP/IOP world projection (handles FOV 300mm vs 340mm vs 370mm automatically!)
+    if (closest.worldCenterMm) {
+      const projected = world3DToNormalized(refImg, closest.worldCenterMm)
+      if (projected) {
+        return { center: projected, radiusMm: closest.endoRadiusMm, included: closest.included }
+      }
+    }
+    return { center: closest.normCenter, radiusMm: closest.endoRadiusMm, included: closest.included }
+  }
+
   const anchorImg = pickReferenceFrame(grid[anchorSlice])
-  const anchorDet = manualSeed
-    ? { center: manualSeed, radiusNorm: 0.068, confidence: 0.95 }
-    : detectLvCenterAndRadius(anchorImg, null)
+  const anchorPrior = !manualSeed ? getCoRegisteredPrior(anchorImg, anchorSlice) : null
+  const anchorFovX = Math.max(120, anchorImg.columns * (anchorImg.pixelSpacingMm[1] || 1.35))
+
+  const anchorCenter: Point2D = manualSeed
+    ? manualSeed
+    : anchorPrior
+      ? anchorPrior.center
+      : detectLvCenterAndRadius(anchorImg, null).center
+
+  const anchorRadiusMm = anchorPrior?.radiusMm ?? 23
 
   const contours: SlicePhaseContours[] = new Array(nSlices)
   for (let s = 0; s < nSlices; s++) {
     const refImg = pickReferenceFrame(grid[s])
-    const det =
-      s === anchorSlice && manualSeed
-        ? anchorDet
-        : detectLvCenterAndRadius(refImg, null, anchorDet.center)
-    const staticContour = segmentSliceFromLvSeed(refImg, det.center, det.radiusNorm, false)
+    const fovX = Math.max(120, refImg.columns * (refImg.pixelSpacingMm[1] || 1.35))
+    const prior = !manualSeed ? getCoRegisteredPrior(refImg, s) : null
+
+    const seedCenter = manualSeed
+      ? manualSeed
+      : prior
+        ? prior.center
+        : anchorCenter
+
+    const estRadiusMm = prior?.radiusMm ?? anchorRadiusMm
+    const blackBlood = isBlackBloodSlice(series, refImg, seedCenter, estRadiusMm)
+
+    let staticContour: SliceContours
+    let finalCenter = seedCenter
+
+    if (blackBlood) {
+      staticContour = segmentBlackBloodFromSeed(refImg, seedCenter, estRadiusMm)
+      const cx = staticContour.lvEndo.reduce((a, p) => a + p.x, 0) / Math.max(1, staticContour.lvEndo.length)
+      const cy = staticContour.lvEndo.reduce((a, p) => a + p.y, 0) / Math.max(1, staticContour.lvEndo.length)
+      finalCenter = { x: Number(cx.toFixed(4)), y: Number(cy.toFixed(4)) }
+    } else {
+      // Bright-blood MDE/LGE or Perfusion: refine ONLY within tight +-10mm breath-hold window around 3D-projected LV center!
+      const refined = prior || manualSeed
+        ? { center: seedCenter, radiusNorm: estRadiusMm / fovX }
+        : detectLvCenterAndRadius(refImg, null, anchorCenter)
+      finalCenter = refined.center
+      staticContour = segmentSliceFromLvSeed(refImg, finalCenter, refined.radiusNorm, false)
+    }
+
     contours[s] = {
       ed: staticContour,
       es: staticContour,
-      included: true,
-      lvCenter: det.center,
+      included: prior ? prior.included : true,
+      lvCenter: finalCenter,
     }
   }
+  void anchorFovX
   return contours
 }
 
@@ -786,4 +1087,5 @@ export function extractRealPerfusionCurves(
   }
   return { timeS, myoSi, aifSi }
 }
+
 

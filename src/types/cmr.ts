@@ -14,6 +14,7 @@ export type SeriesType =
   | 'LAX_2CH'
   | 'LAX_3CH'
   | 'LGE'
+  | 'LGE_LAX'
   | 'T1_MAP'
   | 'T2_MAP'
   | 'T2_STAR'
@@ -195,6 +196,10 @@ export interface ParsedDicomImage {
   maxPixel: number
   invert?: boolean
   transferSyntax?: string
+  /** 3D DICOM ImagePositionPatient (0020,0032) in mm */
+  ipp?: [number, number, number]
+  /** 3D DICOM ImageOrientationPatient (0020,0037): [rowX, rowY, rowZ, colX, colY, colZ] */
+  iop?: [number, number, number, number, number, number]
 }
 
 export interface DicomSeries {
