@@ -35,11 +35,19 @@ export type ViewportTool =
   | 'wl'
   | 'pan_zoom'
   | 'seed_lv'
+  | 'seed_rv'
   | 'contour_lv_endo'
   | 'contour_lv_epi'
   | 'contour_rv_endo'
   | 'ruler'
   | 'roi'
+
+export type ContourEditMode =
+  | 'point'
+  | 'nudge'
+  | 'paint_add'
+  | 'paint_erase'
+  | 'freehand'
 
 export type BullseyeMode =
   | 'thickening'

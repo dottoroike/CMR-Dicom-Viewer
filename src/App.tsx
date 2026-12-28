@@ -9,6 +9,7 @@ import type {
   PatientDemographics,
   Point2D,
   SeriesType,
+  SlicePhaseContours,
   TissueSubTab,
 } from './types/cmr'
 import { SYNTHETIC_CMR_CASES } from './engine/syntheticCases'
@@ -27,6 +28,7 @@ import {
   computeRealAhaSegmentsFromContours,
   extractRealPerfusionCurves,
   segmentRealDicomSaxStack,
+  segmentRvFromBloodPool,
   segmentStaticSaxSeries,
 } from './engine/cardiacSegmentation'
 import { getTranslations } from './i18n/translations'
@@ -40,6 +42,13 @@ import { TissuePanel } from './components/TissuePanel'
 import { FlowPanel } from './components/FlowPanel'
 import { StrainPanel } from './components/StrainPanel'
 import { ReportView } from './components/ReportView'
+
+interface ContourSnapshot {
+  caseId: string
+  seriesId: string
+  saxContours: SlicePhaseContours[]
+  seriesContours?: SlicePhaseContours[]
+}
 
 export function App() {
   const [lang, setLang] = useState<Language>('id')
@@ -60,6 +69,10 @@ export function App() {
   const [colorLut, setColorLut] = useState<ColorLut>('inferno')
   const [flowOffsetCmS, setFlowOffsetCmS] = useState<number>(0)
   const [antiAliasingEnabled, setAntiAliasingEnabled] = useState<boolean>(true)
+
+  // Undo/Redo contour history stacks (up to 30 edits)
+  const [undoStack, setUndoStack] = useState<ContourSnapshot[]>([])
+  const [redoStack, setRedoStack] = useState<ContourSnapshot[]>([])
 
   // AI auto-contour feedback, DICOM loader state & toast notifications
   const [aiScanning, setAiScanning] = useState<boolean>(false)
@@ -218,13 +231,72 @@ export function App() {
     )
   }
 
-  const handleUpdateContourPoint = (
+  const captureContourSnapshot = useCallback((): ContourSnapshot => ({
+    caseId: activeCase.id,
+    seriesId: activeSeries.id,
+    saxContours: JSON.parse(JSON.stringify(activeCase.saxContours)),
+    seriesContours: activeSeries.contours
+      ? JSON.parse(JSON.stringify(activeSeries.contours))
+      : undefined,
+  }), [activeCase.id, activeCase.saxContours, activeSeries.id, activeSeries.contours])
+
+  const pushContourSnapshot = useCallback(() => {
+    const snap = captureContourSnapshot()
+    setUndoStack((prev) => [...prev.slice(-29), snap])
+    setRedoStack([])
+  }, [captureContourSnapshot])
+
+  const applySnapshot = useCallback(
+    (snap: ContourSnapshot) => {
+      setCases((prev) =>
+        prev.map((c) => {
+          if (c.id !== snap.caseId) return c
+          const nextSeries = snap.seriesContours
+            ? c.series.map((s) =>
+                s.id === snap.seriesId ? { ...s, contours: snap.seriesContours } : s
+              )
+            : c.series
+          const nextSegments = c.isCustomDicom
+            ? computeRealAhaSegmentsFromContours(snap.saxContours, activeSeries.fovMm, c.segments)
+            : c.segments
+          return {
+            ...c,
+            series: nextSeries,
+            saxContours: snap.saxContours,
+            segments: nextSegments,
+          }
+        })
+      )
+    },
+    [activeSeries.fovMm]
+  )
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return
+    const last = undoStack[undoStack.length - 1]
+    const currentSnap = captureContourSnapshot()
+    setUndoStack((prev) => prev.slice(0, -1))
+    setRedoStack((prev) => [...prev.slice(-29), currentSnap])
+    applySnapshot(last)
+  }, [undoStack, captureContourSnapshot, applySnapshot])
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return
+    const next = redoStack[redoStack.length - 1]
+    const currentSnap = captureContourSnapshot()
+    setRedoStack((prev) => prev.slice(0, -1))
+    setUndoStack((prev) => [...prev.slice(-29), currentSnap])
+    applySnapshot(next)
+  }, [redoStack, captureContourSnapshot, applySnapshot])
+
+  const handleReplaceContour = (
     sIdx: number,
     phaseTarget: 'ed' | 'es',
     contourKey: 'lvEndo' | 'lvEpi' | 'rvEndo',
-    pointIdx: number,
-    newPt: Point2D
+    newPts: Point2D[],
+    recordHistory = false
   ) => {
+    if (recordHistory) pushContourSnapshot()
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== activeCase.id) return c
@@ -234,8 +306,7 @@ export function App() {
             if (ser.id !== activeSeries.id || !ser.contours) return ser
             const nextC = ser.contours.map((sl, idx) => {
               if (idx !== sIdx) return sl
-              const nextPts = sl.ed[contourKey].map((pt, pIdx) => (pIdx === pointIdx ? newPt : pt))
-              const updated = { ...sl.ed, [contourKey]: nextPts }
+              const updated = { ...sl.ed, [contourKey]: newPts }
               return { ...sl, ed: updated, es: updated }
             })
             return { ...ser, contours: nextC }
@@ -246,14 +317,11 @@ export function App() {
         const nextContours = c.saxContours.map((sl, idx) => {
           if (idx !== sIdx) return sl
           const targetObj = sl[phaseTarget]
-          const nextPts = targetObj[contourKey].map((pt, pIdx) =>
-            pIdx === pointIdx ? newPt : pt
-          )
           return {
             ...sl,
             [phaseTarget]: {
               ...targetObj,
-              [contourKey]: nextPts,
+              [contourKey]: newPts,
             },
           }
         })
@@ -262,6 +330,100 @@ export function App() {
           : c.segments
         return { ...c, saxContours: nextContours, segments: nextSegments }
       })
+    )
+  }
+
+  const handleCopyContourFromSlice = (
+    fromSlice: number,
+    toSlice: number,
+    phaseTarget: 'ed' | 'es',
+    contourKey: 'lvEndo' | 'lvEpi' | 'rvEndo'
+  ) => {
+    const stack =
+      activeSeries.contours && activeSeries.contours.length > 0
+        ? activeSeries.contours
+        : activeCase.saxContours
+    const srcSlice = stack[fromSlice]
+    if (!srcSlice) return
+    const srcPts = srcSlice[phaseTarget][contourKey]
+    if (!srcPts || srcPts.length < 3) {
+      showToast(
+        lang === 'id'
+          ? `Irisan ${fromSlice + 1} belum memiliki kontur ini.`
+          : `Slice ${fromSlice + 1} has no contour to copy.`
+      )
+      return
+    }
+    handleReplaceContour(
+      toSlice,
+      phaseTarget,
+      contourKey,
+      srcPts.map((p) => ({ ...p })),
+      true
+    )
+    showToast(
+      lang === 'id'
+        ? `Kontur disalin dari Irisan ${fromSlice + 1} ke Irisan ${toSlice + 1}.`
+        : `Contour copied from Slice ${fromSlice + 1} to Slice ${toSlice + 1}.`
+    )
+  }
+
+  // 1-Click Smart RV Region-Grow Seed: Click inside RV blood pool -> 2D flood-fill + trabeculation bridge!
+  const handleSeedRvCenter = (sIdx: number, phaseTarget: 'ed' | 'es', seedPt: Point2D) => {
+    if (!activeSeries.isRealDicom || !activeSeries.dicomGrid?.length) {
+      showToast(
+        lang === 'id'
+          ? 'Klik RV aktif pada studi DICOM nyata — gunakan kuas Arsir + / Dorong untuk kasus demo.'
+          : 'RV Seed runs on real DICOM studies — use Paint + / Nudge brush on demo cases.'
+      )
+      return
+    }
+    const row = activeSeries.dicomGrid[Math.min(activeSeries.dicomGrid.length - 1, Math.max(0, sIdx))]
+    if (!row || row.length === 0) return
+
+    const sliceObj = activeCase.saxContours[Math.min(activeCase.saxContours.length - 1, Math.max(0, sIdx))]
+    if (!sliceObj) return
+
+    const edImg = row[activeCase.edPhase % row.length]
+    const esImg = row[activeCase.esPhase % row.length]
+    const lvCenter =
+      sliceObj.lvCenter ?? {
+        x: sliceObj.ed.lvEndo.reduce((a, p) => a + p.x, 0) / Math.max(1, sliceObj.ed.lvEndo.length),
+        y: sliceObj.ed.lvEndo.reduce((a, p) => a + p.y, 0) / Math.max(1, sliceObj.ed.lvEndo.length),
+      }
+
+    const rvEd = segmentRvFromBloodPool(edImg, sliceObj.ed.lvEpi, lvCenter, false, seedPt)
+    const rvEs = segmentRvFromBloodPool(esImg, sliceObj.es.lvEpi, lvCenter, true, seedPt)
+    const targetRv = phaseTarget === 'es' ? rvEs : rvEd
+
+    if (targetRv.length < 4) {
+      showToast(
+        lang === 'id'
+          ? 'Kavitas RV tidak terdeteksi di titik klik — coba klik tepat di area darah terang RV atau gunakan kuas Arsir +.'
+          : 'No RV blood pool detected at click — try clicking bright RV blood or use Paint + brush.'
+      )
+      return
+    }
+
+    pushContourSnapshot()
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id !== activeCase.id) return c
+        const nextContours = c.saxContours.map((sl, idx) => {
+          if (idx !== sIdx) return sl
+          return {
+            ...sl,
+            ed: rvEd.length >= 4 ? { ...sl.ed, rvEndo: rvEd } : sl.ed,
+            es: rvEs.length >= 4 ? { ...sl.es, rvEndo: rvEs } : sl.es,
+          }
+        })
+        return { ...c, saxContours: nextContours }
+      })
+    )
+    showToast(
+      lang === 'id'
+        ? `Kontur RV (ED & ES) Irisan ${sIdx + 1} dikunci otomatis dari kavitas darah RV!`
+        : `RV contour (ED & ES) on Slice ${sIdx + 1} locked from RV blood pool!`
     )
   }
 
@@ -648,9 +810,16 @@ export function App() {
               aiScanning={aiScanning}
               onRunAiAutoContour={handleRunAiAutoContour}
               onSeedLvCenter={handleSeedLvCenter}
+              onSeedRvCenter={handleSeedRvCenter}
               onToggleSliceIncluded={handleToggleSliceIncluded}
               onFlipSliceOrder={handleFlipSliceOrder}
-              onUpdateContourPoint={handleUpdateContourPoint}
+              onBeginContourEdit={pushContourSnapshot}
+              onReplaceContour={handleReplaceContour}
+              onCopyContourFromSlice={handleCopyContourFromSlice}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
             />
           </section>
 

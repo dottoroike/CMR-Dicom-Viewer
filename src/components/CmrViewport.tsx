@@ -1,30 +1,39 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   ArrowUpDown,
+  Brush,
   CheckSquare,
   Circle,
   Compass,
   Contrast,
+  Copy,
   Crosshair,
+  Eraser,
   Eye,
   EyeOff,
   Focus,
   Grid2x2,
+  MousePointer2,
   Move,
   Palette,
   Pause,
+  Pencil,
   PenTool,
   Play,
+  Redo2,
   RotateCcw,
   Ruler,
   Sparkles,
   Square,
   Trash2,
+  Undo2,
+  Wand2,
 } from 'lucide-react'
 import type {
   AnnotationItem,
   CmrCase,
   ColorLut,
+  ContourEditMode,
   DicomSeries,
   Language,
   LgeAlgorithm,
@@ -39,6 +48,14 @@ import {
   renderCmrFrame,
   strokeClosedContour,
 } from '../engine/mriRenderer'
+import {
+  applyBrushNudge,
+  applyBrushPaintMask,
+  applyFreehandRedraw,
+  dragContourNodeSmooth,
+  findNearestContourHandle,
+  smoothClosedPolygon,
+} from '../engine/contourEditor'
 
 interface CmrViewportProps {
   cmrCase: CmrCase
@@ -59,15 +76,27 @@ interface CmrViewportProps {
   aiScanning: boolean
   onRunAiAutoContour: () => void
   onSeedLvCenter: (sliceIndex: number, seedPt: Point2D) => void
+  onSeedRvCenter: (sliceIndex: number, phaseTarget: 'ed' | 'es', seedPt: Point2D) => void
   onToggleSliceIncluded: (sliceIndex: number) => void
   onFlipSliceOrder: () => void
-  onUpdateContourPoint: (
+  onBeginContourEdit: () => void
+  onReplaceContour: (
     sliceIndex: number,
     phaseTarget: 'ed' | 'es',
     contourKey: 'lvEndo' | 'lvEpi' | 'rvEndo',
-    pointIdx: number,
-    newPt: Point2D
+    newPts: Point2D[],
+    recordHistory?: boolean
   ) => void
+  onCopyContourFromSlice: (
+    fromSlice: number,
+    toSlice: number,
+    phaseTarget: 'ed' | 'es',
+    contourKey: 'lvEndo' | 'lvEpi' | 'rvEndo'
+  ) => void
+  onUndo: () => void
+  onRedo: () => void
+  canUndo: boolean
+  canRedo: boolean
 }
 
 const WL_PRESETS = [
@@ -76,6 +105,12 @@ const WL_PRESETS = [
   { id: 'soft', label: 'Soft Tissue', ww: 1.35, wc: -0.05 },
   { id: 'flow', label: 'Flow', ww: 0.9, wc: 0.0 },
 ]
+
+const BRUSH_SIZES = [
+  { id: 'sm', label: 'S', r: 0.028 },
+  { id: 'md', label: 'M', r: 0.048 },
+  { id: 'lg', label: 'L', r: 0.075 },
+] as const
 
 export const CmrViewport: React.FC<CmrViewportProps> = ({
   cmrCase,
@@ -96,9 +131,16 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   aiScanning,
   onRunAiAutoContour,
   onSeedLvCenter,
+  onSeedRvCenter,
   onToggleSliceIncluded,
   onFlipSliceOrder,
-  onUpdateContourPoint,
+  onBeginContourEdit,
+  onReplaceContour,
+  onCopyContourFromSlice,
+  onUndo,
+  onRedo,
+  canUndo,
+  canRedo,
 }) => {
   const t = getTranslations(lang)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -106,6 +148,15 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null)
 
   const [tool, setTool] = useState<ViewportTool>('contour_lv_endo')
+  const [editMode, setEditMode] = useState<ContourEditMode>('point')
+  const [brushRadiusNorm, setBrushRadiusNorm] = useState<number>(0.048)
+  const [hoverPt, setHoverPt] = useState<Point2D | null>(null)
+  const [hoverHandle, setHoverHandle] = useState<{
+    contourKey: 'lvEndo' | 'lvEpi' | 'rvEndo'
+    pointIdx: number
+  } | null>(null)
+  const [activeStroke, setActiveStroke] = useState<Point2D[]>([])
+
   const [windowWidth, setWindowWidth] = useState(1.0)
   const [windowCenter, setWindowCenter] = useState(0.0)
   const [zoom, setZoom] = useState(1.0)
@@ -117,7 +168,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([])
   const [draftAnnot, setDraftAnnot] = useState<{ p1: Point2D; p2: Point2D } | null>(null)
   const [dragState, setDragState] = useState<{
-    mode: 'wl' | 'pan' | 'contour' | 'annot' | null
+    mode: 'wl' | 'pan' | 'contour' | 'nudge' | 'paint' | 'freehand' | 'annot' | null
     startX: number
     startY: number
     initWW: number
@@ -312,7 +363,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         ctx.restore()
       }
 
-      // Show draggable control handles ONLY when paused or actively dragging (clean cvi42 cine playback!)
+      // Show draggable control handles ONLY in point mode when paused/dragging (clean cvi42 view!)
       const activeKey =
         tool === 'contour_lv_endo'
           ? 'lvEndo'
@@ -322,27 +373,135 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               ? 'rvEndo'
               : null
 
-      if (activeKey && (!isPlaying || dragState.mode === 'contour')) {
+      if (activeKey && editMode === 'point' && (!isPlaying || dragState.mode === 'contour')) {
         const pts = currentContours[activeKey]
         const handleColor =
           activeKey === 'lvEndo' ? '#ef4444' : activeKey === 'lvEpi' ? '#10b981' : '#f59e0b'
-        const rBase = 3.1 / Math.sqrt(zoom)
+        const rBase = 3.4 / Math.sqrt(zoom)
         pts.forEach((pt, idx) => {
           const isActiveNode = dragState.mode === 'contour' && dragState.pointIdx === idx
+          const isHoveredNode =
+            hoverHandle?.contourKey === activeKey && hoverHandle.pointIdx === idx
+          const cxNode = imgRect.x + pt.x * imgRect.w
+          const cyNode = imgRect.y + pt.y * imgRect.h
+
+          if (isHoveredNode || isActiveNode) {
+            ctx.beginPath()
+            ctx.arc(cxNode, cyNode, rBase * 2.2, 0, Math.PI * 2)
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+            ctx.fill()
+          }
           ctx.beginPath()
-          ctx.arc(
-            imgRect.x + pt.x * imgRect.w,
-            imgRect.y + pt.y * imgRect.h,
-            isActiveNode ? rBase * 1.65 : rBase,
-            0,
-            Math.PI * 2
-          )
+          ctx.arc(cxNode, cyNode, isActiveNode || isHoveredNode ? rBase * 1.55 : rBase, 0, Math.PI * 2)
           ctx.fillStyle = isActiveNode ? '#ffffff' : handleColor
           ctx.fill()
-          ctx.strokeStyle = '#090b0e'
-          ctx.lineWidth = 1.1 / Math.sqrt(zoom)
+          ctx.strokeStyle = isHoveredNode ? '#ffffff' : '#090b0e'
+          ctx.lineWidth = (isHoveredNode ? 1.4 : 1.1) / Math.sqrt(zoom)
           ctx.stroke()
         })
+      }
+
+      // Live Arsiran (Paint + / Erase -) preview trail before committing on mouse-up
+      if (activeKey && dragState.mode === 'paint' && activeStroke.length > 0) {
+        const isErase = editMode === 'paint_erase'
+        const strokeColor = isErase
+          ? 'rgba(244, 63, 94, 0.42)'
+          : activeKey === 'lvEndo'
+            ? 'rgba(239, 68, 68, 0.36)'
+            : activeKey === 'lvEpi'
+              ? 'rgba(16, 185, 129, 0.36)'
+              : 'rgba(245, 158, 11, 0.42)'
+        const rCanvas = brushRadiusNorm * Math.min(imgRect.w, imgRect.h)
+        ctx.save()
+        ctx.lineCap = 'round'
+        ctx.lineJoin = 'round'
+        ctx.strokeStyle = strokeColor
+        ctx.lineWidth = rCanvas * 2
+        ctx.beginPath()
+        activeStroke.forEach((p, i) => {
+          const x = imgRect.x + p.x * imgRect.w
+          const y = imgRect.y + p.y * imgRect.h
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        if (activeStroke.length === 1) {
+          const x = imgRect.x + activeStroke[0].x * imgRect.w
+          const y = imgRect.y + activeStroke[0].y * imgRect.h
+          ctx.arc(x, y, rCanvas, 0, Math.PI * 2)
+          ctx.fillStyle = strokeColor
+          ctx.fill()
+        } else {
+          ctx.stroke()
+        }
+        ctx.restore()
+      }
+
+      // Live Freehand / Partial Redraw preview curve
+      if (activeKey && dragState.mode === 'freehand' && activeStroke.length >= 2) {
+        const lineColor =
+          activeKey === 'lvEndo' ? '#f87171' : activeKey === 'lvEpi' ? '#34d399' : '#fbbf24'
+        ctx.save()
+        ctx.strokeStyle = lineColor
+        ctx.lineWidth = 2.4 / Math.sqrt(zoom)
+        ctx.setLineDash([5 / Math.sqrt(zoom), 3 / Math.sqrt(zoom)])
+        ctx.beginPath()
+        activeStroke.forEach((p, i) => {
+          const x = imgRect.x + p.x * imgRect.w
+          const y = imgRect.y + p.y * imgRect.h
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        ctx.stroke()
+        ctx.setLineDash([])
+        // Mark start and end snap anchors
+        const firstP = activeStroke[0]
+        const lastP = activeStroke[activeStroke.length - 1]
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        ctx.arc(imgRect.x + firstP.x * imgRect.w, imgRect.y + firstP.y * imgRect.h, 3.2 / Math.sqrt(zoom), 0, Math.PI * 2)
+        ctx.arc(imgRect.x + lastP.x * imgRect.w, imgRect.y + lastP.y * imgRect.h, 3.2 / Math.sqrt(zoom), 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
+
+      // Live Translucent Circular Brush Cursor for Nudge / Arsiran Add / Arsiran Erase
+      if (
+        activeKey &&
+        hoverPt &&
+        (editMode === 'nudge' || editMode === 'paint_add' || editMode === 'paint_erase')
+      ) {
+        const bx = imgRect.x + hoverPt.x * imgRect.w
+        const by = imgRect.y + hoverPt.y * imgRect.h
+        const br = brushRadiusNorm * Math.min(imgRect.w, imgRect.h)
+        const isErase = editMode === 'paint_erase'
+        const ringColor = isErase
+          ? '#fb7185'
+          : activeKey === 'lvEndo'
+            ? '#f87171'
+            : activeKey === 'lvEpi'
+              ? '#34d399'
+              : '#fbbf24'
+        ctx.save()
+        ctx.beginPath()
+        ctx.arc(bx, by, br, 0, Math.PI * 2)
+        ctx.fillStyle = isErase ? 'rgba(244, 63, 94, 0.12)' : 'rgba(20, 184, 166, 0.10)'
+        ctx.fill()
+        ctx.strokeStyle = ringColor
+        ctx.lineWidth = 1.5 / Math.sqrt(zoom)
+        if (editMode === 'nudge') ctx.setLineDash([4 / Math.sqrt(zoom), 3 / Math.sqrt(zoom)])
+        ctx.stroke()
+        ctx.setLineDash([])
+        // Subtle center + or - indicator
+        const s = 3.5 / Math.sqrt(zoom)
+        ctx.beginPath()
+        ctx.moveTo(bx - s, by)
+        ctx.lineTo(bx + s, by)
+        if (editMode === 'paint_add') {
+          ctx.moveTo(bx, by - s)
+          ctx.lineTo(bx, by + s)
+        }
+        ctx.stroke()
+        ctx.restore()
       }
     }
 
@@ -414,6 +573,11 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     antiAliasingEnabled,
     flowOffsetCmS,
     tool,
+    editMode,
+    brushRadiusNorm,
+    hoverPt,
+    hoverHandle,
+    activeStroke,
     dragState,
     annotations,
     draftAnnot,
@@ -494,6 +658,44 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     }
   }
 
+  const activeContourKey: 'lvEndo' | 'lvEpi' | 'rvEndo' | null =
+    tool === 'contour_lv_endo'
+      ? 'lvEndo'
+      : tool === 'contour_lv_epi'
+        ? 'lvEpi'
+        : tool === 'contour_rv_endo'
+          ? 'rvEndo'
+          : null
+
+  // Keyboard shortcuts for blazing-fast cvi42 contour editing (1..5 modes, [ / ] brush size, Ctrl+Z / Ctrl+Y)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) onRedo()
+        else onUndo()
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault()
+        onRedo()
+        return
+      }
+      if (!isSaxSeries || !activeContourKey) return
+      if (e.key === '1') setEditMode('point')
+      else if (e.key === '2') setEditMode('nudge')
+      else if (e.key === '3') setEditMode('paint_add')
+      else if (e.key === '4') setEditMode('paint_erase')
+      else if (e.key === '5') setEditMode('freehand')
+      else if (e.key === '[') setBrushRadiusNorm((r) => Math.max(0.018, Number((r - 0.01).toFixed(3))))
+      else if (e.key === ']') setBrushRadiusNorm((r) => Math.min(0.11, Number((r + 0.01).toFixed(3))))
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isSaxSeries, activeContourKey, onUndo, onRedo])
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (quadMode) return
     const pt = getNormalizedImagePoint(e)
@@ -505,31 +707,105 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       return
     }
 
-    if (tool === 'contour_lv_endo' || tool === 'contour_lv_epi' || tool === 'contour_rv_endo') {
+    // 1-Click RV Smart Region-Grow tool: Click inside RV blood pool -> 2D flood-fill + trabeculation bridge!
+    if (tool === 'seed_rv' && isSaxSeries && activeSeries.type === 'SAX_CINE') {
+      if (isPlaying) onTogglePlay()
+      onSeedRvCenter(clampedSlice, editingTargetPhase, pt)
+      setTool('contour_rv_endo')
+      return
+    }
+
+    if (activeContourKey) {
       if (!isSaxSeries || !isSliceIncluded) return
-      const contourKey =
-        tool === 'contour_lv_endo' ? 'lvEndo' : tool === 'contour_lv_epi' ? 'lvEpi' : 'rvEndo'
-      const pts = currentContours[contourKey]
-      let closestIdx = -1
-      let closestDist = 0.055 / Math.sqrt(zoom)
-      pts.forEach((p, idx) => {
-        const d = Math.hypot(p.x - pt.x, p.y - pt.y)
-        if (d < closestDist) {
-          closestDist = d
-          closestIdx = idx
+
+      // Mode 1: Smart Point Drag (auto-selects nearest contour handle across LV Endo / LV Epi / RV!)
+      if (editMode === 'point') {
+        const allowedKeys: ('lvEndo' | 'lvEpi' | 'rvEndo')[] =
+          activeSeries.type === 'SAX_CINE'
+            ? [activeContourKey, 'lvEndo', 'lvEpi', 'rvEndo'].filter(
+                (v, i, arr) => arr.indexOf(v) === i
+              ) as ('lvEndo' | 'lvEpi' | 'rvEndo')[]
+            : [activeContourKey, 'lvEndo', 'lvEpi'].filter(
+                (v, i, arr) => arr.indexOf(v) === i
+              ) as ('lvEndo' | 'lvEpi' | 'rvEndo')[]
+
+        const hit = findNearestContourHandle(currentContours, pt, 0.062 / Math.sqrt(zoom), allowedKeys)
+        if (hit) {
+          if (isPlaying) onTogglePlay()
+          onBeginContourEdit()
+          // Auto-switch active contour pill if user grabbed another contour's dot!
+          if (hit.contourKey !== activeContourKey) {
+            setTool(
+              hit.contourKey === 'lvEndo'
+                ? 'contour_lv_endo'
+                : hit.contourKey === 'lvEpi'
+                  ? 'contour_lv_epi'
+                  : 'contour_rv_endo'
+            )
+          }
+          setDragState({
+            mode: 'contour',
+            startX: e.clientX,
+            startY: e.clientY,
+            initWW: windowWidth,
+            initWC: windowCenter,
+            initPan: pan,
+            contourKey: hit.contourKey,
+            pointIdx: hit.pointIdx,
+          })
+          return
         }
-      })
-      if (closestIdx >= 0) {
+      }
+
+      // Mode 2: cvi42 Clay Nudge Brush (pushes contour rim smoothly like modeling clay!)
+      if (editMode === 'nudge') {
         if (isPlaying) onTogglePlay()
+        onBeginContourEdit()
+        const targetPts = currentSliceObj[editingTargetPhase][activeContourKey]
+        const nudged = applyBrushNudge(targetPts, pt, brushRadiusNorm)
+        if (nudged !== targetPts) {
+          onReplaceContour(clampedSlice, editingTargetPhase, activeContourKey, nudged, false)
+        }
         setDragState({
-          mode: 'contour',
+          mode: 'nudge',
           startX: e.clientX,
           startY: e.clientY,
           initWW: windowWidth,
           initWC: windowCenter,
           initPan: pan,
-          contourKey,
-          pointIdx: closestIdx,
+          contourKey: activeContourKey,
+        })
+        return
+      }
+
+      // Mode 3 & 4: Arsiran Paint (+) / Erase (-) Brush! Works even from empty RV contour!
+      if (editMode === 'paint_add' || editMode === 'paint_erase') {
+        if (isPlaying) onTogglePlay()
+        setActiveStroke([pt])
+        setDragState({
+          mode: 'paint',
+          startX: e.clientX,
+          startY: e.clientY,
+          initWW: windowWidth,
+          initWC: windowCenter,
+          initPan: pan,
+          contourKey: activeContourKey,
+        })
+        return
+      }
+
+      // Mode 5: Freehand Draw / Partial Redraw (auto-splices partial arc or replaces full loop!)
+      if (editMode === 'freehand') {
+        if (isPlaying) onTogglePlay()
+        setActiveStroke([pt])
+        setDragState({
+          mode: 'freehand',
+          startX: e.clientX,
+          startY: e.clientY,
+          initWW: windowWidth,
+          initWC: windowCenter,
+          initPan: pan,
+          contourKey: activeContourKey,
         })
         return
       }
@@ -571,16 +847,46 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!dragState.mode) return
+    const pt = getNormalizedImagePoint(e)
+    setHoverPt(pt)
+
+    // Hover feedback when idle in point mode
+    if (!dragState.mode) {
+      if (activeContourKey && editMode === 'point' && isSaxSeries && isSliceIncluded) {
+        const hit = findNearestContourHandle(currentContours, pt, 0.055 / Math.sqrt(zoom), [activeContourKey])
+        setHoverHandle(hit ? { contourKey: hit.contourKey, pointIdx: hit.pointIdx } : null)
+      } else if (hoverHandle) {
+        setHoverHandle(null)
+      }
+      return
+    }
 
     if (dragState.mode === 'contour' && dragState.contourKey && dragState.pointIdx !== undefined) {
-      const pt = getNormalizedImagePoint(e)
-      onUpdateContourPoint(clampedSlice, editingTargetPhase, dragState.contourKey, dragState.pointIdx, pt)
+      const basePts = currentSliceObj[editingTargetPhase][dragState.contourKey]
+      const updated = dragContourNodeSmooth(basePts, dragState.pointIdx, pt, !e.altKey)
+      onReplaceContour(clampedSlice, editingTargetPhase, dragState.contourKey, updated, false)
+      return
+    }
+
+    if (dragState.mode === 'nudge' && dragState.contourKey) {
+      const basePts = currentSliceObj[editingTargetPhase][dragState.contourKey]
+      const nudged = applyBrushNudge(basePts, pt, brushRadiusNorm)
+      if (nudged !== basePts) {
+        onReplaceContour(clampedSlice, editingTargetPhase, dragState.contourKey, nudged, false)
+      }
+      return
+    }
+
+    if (dragState.mode === 'paint' || dragState.mode === 'freehand') {
+      setActiveStroke((prev) => {
+        const last = prev[prev.length - 1]
+        if (last && Math.hypot(last.x - pt.x, last.y - pt.y) < 0.005) return prev
+        return [...prev, pt]
+      })
       return
     }
 
     if (dragState.mode === 'annot' && draftAnnot) {
-      const pt = getNormalizedImagePoint(e)
       setDraftAnnot({ ...draftAnnot, p2: pt })
       return
     }
@@ -602,6 +908,21 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   }
 
   const handleMouseUp = () => {
+    if (dragState.mode === 'paint' && dragState.contourKey && activeStroke.length > 0) {
+      const basePts = currentSliceObj[editingTargetPhase][dragState.contourKey]
+      const mode = editMode === 'paint_erase' ? 'erase' : 'add'
+      const nextPts = applyBrushPaintMask(basePts, activeStroke, brushRadiusNorm, mode, 18)
+      onReplaceContour(clampedSlice, editingTargetPhase, dragState.contourKey, nextPts, true)
+      setActiveStroke([])
+    }
+
+    if (dragState.mode === 'freehand' && dragState.contourKey && activeStroke.length >= 4) {
+      const basePts = currentSliceObj[editingTargetPhase][dragState.contourKey]
+      const nextPts = applyFreehandRedraw(basePts, activeStroke, 18)
+      onReplaceContour(clampedSlice, editingTargetPhase, dragState.contourKey, nextPts, true)
+      setActiveStroke([])
+    }
+
     if (dragState.mode === 'annot' && draftAnnot && (tool === 'ruler' || tool === 'roi')) {
       const dist = Math.hypot(draftAnnot.p2.x - draftAnnot.p1.x, draftAnnot.p2.y - draftAnnot.p1.y)
       if (dist > 0.015) {
@@ -624,10 +945,25 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     setDragState((s) => ({ ...s, mode: null }))
   }
 
+  const handleMouseLeave = () => {
+    setHoverPt(null)
+    setHoverHandle(null)
+    handleMouseUp()
+  }
+
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || tool === 'pan_zoom') {
       e.preventDefault()
       setZoom((z) => Math.max(0.75, Math.min(3.5, z - e.deltaY * 0.0015)))
+    } else if (
+      e.shiftKey &&
+      activeContourKey &&
+      (editMode === 'nudge' || editMode === 'paint_add' || editMode === 'paint_erase')
+    ) {
+      e.preventDefault()
+      setBrushRadiusNorm((r) =>
+        Math.max(0.018, Math.min(0.11, Number((r + (e.deltaY < 0 ? 0.008 : -0.008)).toFixed(3))))
+      )
     } else if (activeSeries.sliceCount > 1) {
       const dir = e.deltaY > 0 ? 1 : -1
       onSliceChange(Math.max(0, Math.min(activeSeries.sliceCount - 1, sliceIndex + dir)))
@@ -666,10 +1002,15 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             [
               { id: 'wl', icon: Contrast, label: t.viewport.tools.wl },
               { id: 'pan_zoom', icon: Move, label: t.viewport.tools.pan_zoom },
-              { id: 'seed_lv', icon: Crosshair, label: lang === 'id' ? 'Klik Pusat LV' : 'Seed LV' },
+              { id: 'seed_lv', icon: Crosshair, label: lang === 'id' ? 'Klik LV' : 'Seed LV' },
+              ...(activeSeries.type === 'SAX_CINE'
+                ? [{ id: 'seed_rv' as const, icon: Crosshair, label: lang === 'id' ? 'Klik RV' : 'Seed RV', dot: '#f59e0b' }]
+                : []),
               { id: 'contour_lv_endo', icon: PenTool, label: t.viewport.tools.contour_lv_endo, dot: '#ef4444' },
               { id: 'contour_lv_epi', icon: PenTool, label: t.viewport.tools.contour_lv_epi, dot: '#10b981' },
-              { id: 'contour_rv_endo', icon: PenTool, label: t.viewport.tools.contour_rv_endo, dot: '#f59e0b' },
+              ...(activeSeries.type === 'SAX_CINE'
+                ? [{ id: 'contour_rv_endo' as const, icon: PenTool, label: t.viewport.tools.contour_rv_endo, dot: '#f59e0b' }]
+                : []),
               { id: 'ruler', icon: Ruler, label: t.viewport.tools.ruler },
               { id: 'roi', icon: Circle, label: t.viewport.tools.roi },
             ] as const
@@ -686,7 +1027,9 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                   active
                     ? item.id === 'seed_lv'
                       ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/60'
-                      : 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
+                      : item.id === 'seed_rv'
+                        ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                        : 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
                 }`}
               >
@@ -802,6 +1145,183 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         </div>
       </div>
 
+      {/* Circle cvi42-Style Contour Edit Sub-Toolbar (Point, Nudge Clay, Arsiran +/-, Freehand, Smooth, Copy, Undo/Redo) */}
+      {isSaxSeries && activeContourKey && isSliceIncluded && !quadMode && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#090D13] border-b border-slate-800/80 flex-wrap text-[11px]">
+          <div className="flex items-center gap-1 flex-wrap">
+            <span
+              className="w-2 h-2 rounded-full mr-0.5 shrink-0"
+              style={{
+                backgroundColor:
+                  activeContourKey === 'lvEndo'
+                    ? '#ef4444'
+                    : activeContourKey === 'lvEpi'
+                      ? '#10b981'
+                      : '#f59e0b',
+              }}
+            />
+            {(
+              [
+                {
+                  id: 'point' as const,
+                  icon: MousePointer2,
+                  label: lang === 'id' ? 'Geser Titik' : 'Drag Point',
+                  tip: lang === 'id' ? 'Geser titik mulus (Alt = 1 titik saja) [1]' : 'Smooth point drag (Alt = single point) [1]',
+                },
+                {
+                  id: 'nudge' as const,
+                  icon: Circle,
+                  label: lang === 'id' ? 'Dorong' : 'Nudge',
+                  tip: lang === 'id' ? 'Kuas dorong kontur seperti tanah liat [2]' : 'Clay nudge brush [2]',
+                },
+                {
+                  id: 'paint_add' as const,
+                  icon: Brush,
+                  label: lang === 'id' ? 'Arsir +' : 'Paint +',
+                  tip: lang === 'id' ? 'Arsir untuk menambah area kontur (bisa dari kosong!) [3]' : 'Paint to add contour area [3]',
+                },
+                {
+                  id: 'paint_erase' as const,
+                  icon: Eraser,
+                  label: lang === 'id' ? 'Arsir −' : 'Erase −',
+                  tip: lang === 'id' ? 'Arsir untuk mengikis / menghapus bagian kontur [4]' : 'Erase to trim contour area [4]',
+                },
+                {
+                  id: 'freehand' as const,
+                  icon: Pencil,
+                  label: lang === 'id' ? 'Sketsa' : 'Freehand',
+                  tip: lang === 'id' ? 'Gambar ulang sebagian dinding atau lingkaran penuh [5]' : 'Freehand / partial wall redraw [5]',
+                },
+              ] as const
+            ).map((m) => {
+              const Icon = m.icon
+              const active = editMode === m.id
+              return (
+                <button
+                  key={m.id}
+                  id={`edit-mode-${m.id}`}
+                  onClick={() => setEditMode(m.id)}
+                  title={m.tip}
+                  className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? m.id === 'paint_erase'
+                        ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/50'
+                        : 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span>{m.label}</span>
+                </button>
+              )
+            })}
+
+            {/* Brush Radius Selector (S / M / L) when Nudge or Arsiran is active */}
+            {(editMode === 'nudge' || editMode === 'paint_add' || editMode === 'paint_erase') && (
+              <div className="flex items-center gap-0.5 ml-1 pl-2 border-l border-slate-800">
+                <span className="text-[10px] text-slate-500 mr-1 hidden sm:inline">
+                  {lang === 'id' ? 'Kuas:' : 'Size:'}
+                </span>
+                {BRUSH_SIZES.map((b) => (
+                  <button
+                    key={b.id}
+                    onClick={() => setBrushRadiusNorm(b.r)}
+                    title={lang === 'id' ? 'Ukuran kuas ([ / ] atau Shift+Scroll)' : 'Brush size ([ / ] or Shift+Scroll)'}
+                    className={`w-5 h-5 rounded text-[10px] font-mono-num font-semibold cursor-pointer ${
+                      Math.abs(brushRadiusNorm - b.r) < 0.01
+                        ? 'bg-teal-500/25 text-teal-200 ring-1 ring-teal-400/50'
+                        : 'bg-slate-800/70 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Quick Clinical Contour Actions: Smooth, Copy Adjacent Slice, Clear RV, Undo / Redo */}
+          <div className="flex items-center gap-1">
+            <button
+              id="btn-smooth-contour"
+              onClick={() => {
+                const pts = currentSliceObj[editingTargetPhase][activeContourKey]
+                if (pts.length >= 4) {
+                  onReplaceContour(
+                    clampedSlice,
+                    editingTargetPhase,
+                    activeContourKey,
+                    smoothClosedPolygon(pts, 2),
+                    true
+                  )
+                }
+              }}
+              title={lang === 'id' ? 'Haluskan kurva kontur aktif' : 'Smooth active contour curve'}
+              className="flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-medium text-slate-300 bg-slate-800/70 hover:bg-slate-700 cursor-pointer"
+            >
+              <Wand2 className="w-3 h-3 text-teal-400" />
+              <span className="hidden xl:inline">{lang === 'id' ? 'Haluskan' : 'Smooth'}</span>
+            </button>
+
+            {totalSlices > 1 && (
+              <button
+                id="btn-copy-prev-slice"
+                onClick={() => {
+                  const src = clampedSlice > 0 ? clampedSlice - 1 : Math.min(totalSlices - 1, clampedSlice + 1)
+                  onCopyContourFromSlice(src, clampedSlice, editingTargetPhase, activeContourKey)
+                }}
+                title={
+                  lang === 'id'
+                    ? `Salin kontur dari Irisan ${clampedSlice > 0 ? clampedSlice : clampedSlice + 2}`
+                    : `Copy contour from Slice ${clampedSlice > 0 ? clampedSlice : clampedSlice + 2}`
+                }
+                className="flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-medium text-slate-300 bg-slate-800/70 hover:bg-slate-700 cursor-pointer"
+              >
+                <Copy className="w-3 h-3 text-sky-400" />
+                <span className="hidden xl:inline">
+                  {lang === 'id'
+                    ? `Salin S${clampedSlice > 0 ? clampedSlice : clampedSlice + 2}`
+                    : `Copy S${clampedSlice > 0 ? clampedSlice : clampedSlice + 2}`}
+                </span>
+              </button>
+            )}
+
+            {activeContourKey === 'rvEndo' && (
+              <button
+                id="btn-clear-rv"
+                onClick={() => onReplaceContour(clampedSlice, editingTargetPhase, 'rvEndo', [], true)}
+                title={lang === 'id' ? 'Hapus kontur RV di irisan ini (mis. apeks tanpa RV)' : 'Clear RV contour on this slice'}
+                className="flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span className="hidden xl:inline">{lang === 'id' ? 'Hapus RV' : 'Clear RV'}</span>
+              </button>
+            )}
+
+            <div className="flex items-center gap-0.5 ml-1 pl-1.5 border-l border-slate-800">
+              <button
+                id="btn-undo-contour"
+                onClick={onUndo}
+                disabled={!canUndo}
+                title="Undo (Ctrl+Z)"
+                className="p-1 rounded text-slate-300 hover:bg-slate-800 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                id="btn-redo-contour"
+                onClick={onRedo}
+                disabled={!canRedo}
+                title="Redo (Ctrl+Y)"
+                className="p-1 rounded text-slate-300 hover:bg-slate-800 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Canvas Stage */}
       <div
         className="flex-1 relative flex items-center justify-center overflow-hidden p-2"
@@ -815,13 +1335,16 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseUp}
+              onMouseLeave={handleMouseLeave}
               className={`w-full h-full rounded-lg border border-slate-800/80 shadow-2xl ${
                 tool === 'pan_zoom'
                   ? 'cursor-grab active:cursor-grabbing'
-                  : tool === 'seed_lv' || tool.startsWith('contour_')
-                    ? 'cursor-crosshair'
-                    : 'cursor-default'
+                  : activeContourKey &&
+                      (editMode === 'nudge' || editMode === 'paint_add' || editMode === 'paint_erase')
+                    ? 'cursor-none'
+                    : tool === 'seed_lv' || tool === 'seed_rv' || tool.startsWith('contour_')
+                      ? 'cursor-crosshair'
+                      : 'cursor-default'
               }`}
             />
 
@@ -936,13 +1459,23 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         )}
       </div>
 
-      {/* Mode Hint Banner (Seed LV or Edit Contour) */}
+      {/* Mode Hint Banner (Seed LV or Seed RV) */}
       {isSaxSeries && !quadMode && tool === 'seed_lv' && (
         <div className="px-3 py-1 bg-emerald-950/50 border-t border-emerald-500/35 flex items-center justify-between text-[11px] text-emerald-200">
           <span>
             {lang === 'id'
               ? 'Klik TEPAT DI TENGAH kavitas Ventrikel Kiri (LV) — AI akan menyelaraskan kontur LV & RV di seluruh irisan seri aktif secara instan.'
               : 'Click directly inside the center of the Left Ventricle cavity — AI will snap smooth contours across the active series.'}
+          </span>
+        </div>
+      )}
+
+      {isSaxSeries && !quadMode && tool === 'seed_rv' && (
+        <div className="px-3 py-1 bg-amber-950/50 border-t border-amber-500/40 flex items-center justify-between text-[11px] text-amber-200">
+          <span>
+            {lang === 'id'
+              ? 'Klik DI DALAM kavitas darah Ventrikel Kanan (RV) — 2D Blood-Pool AI akan mengisi rongga RV, menjembatani trabekulasi, dan mengunci batas septum LV otomatis!'
+              : 'Click inside the Right Ventricle (RV) blood pool — 2D Region-Grow AI will trace RV, bridge trabeculations, and respect the LV septum!'}
           </span>
         </div>
       )}
