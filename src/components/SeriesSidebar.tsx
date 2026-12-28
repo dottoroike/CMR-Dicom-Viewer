@@ -9,29 +9,49 @@ interface SeriesSidebarProps {
   cmrCase: CmrCase
   activeSeriesId: string
   onSelectSeries: (series: DicomSeries) => void
+  onReclassifySeries: (seriesId: string, newType: SeriesType) => void
   onUpdatePatient: (patch: Partial<PatientDemographics>) => void
   onDropDicomFiles: (files: FileList | File[]) => void
   lang: Language
 }
 
 const SERIES_BADGE: Record<SeriesType, { label: string; color: string }> = {
-  SAX_CINE: { label: 'SAX', color: 'bg-red-500/20 text-red-300 border-red-500/30' },
-  LAX_4CH: { label: '4CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/30' },
-  LAX_2CH: { label: '2CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/30' },
-  LAX_3CH: { label: '3CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/30' },
-  LGE: { label: 'LGE', color: 'bg-orange-500/20 text-orange-300 border-orange-500/30' },
-  T1_MAP: { label: 'T1', color: 'bg-amber-500/20 text-amber-300 border-amber-500/30' },
-  T2_MAP: { label: 'T2', color: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' },
-  T2_STAR: { label: 'T2*', color: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' },
-  FLOW_AO: { label: 'AO', color: 'bg-teal-500/20 text-teal-300 border-teal-500/30' },
-  FLOW_MPA: { label: 'MPA', color: 'bg-rose-500/20 text-rose-300 border-rose-500/30' },
-  PERFUSION: { label: 'PERF', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' },
+  SAX_CINE: { label: 'SAX', color: 'bg-red-500/20 text-red-300 border-red-500/35' },
+  LAX_4CH: { label: '4CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/35' },
+  LAX_2CH: { label: '2CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/35' },
+  LAX_3CH: { label: '3CH', color: 'bg-sky-500/20 text-sky-300 border-sky-500/35' },
+  LGE: { label: 'LGE', color: 'bg-orange-500/20 text-orange-300 border-orange-500/35' },
+  T1_MAP: { label: 'T1', color: 'bg-amber-500/20 text-amber-300 border-amber-500/35' },
+  T2_MAP: { label: 'T2', color: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/35' },
+  T2_STAR: { label: 'T2*', color: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/35' },
+  FLOW_AO: { label: 'AO', color: 'bg-teal-500/20 text-teal-300 border-teal-500/35' },
+  FLOW_MPA: { label: 'MPA', color: 'bg-rose-500/20 text-rose-300 border-rose-500/35' },
+  PERFUSION: { label: 'PERF', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35' },
+  ANATOMY: { label: 'ANAT', color: 'bg-slate-600/25 text-slate-300 border-slate-600/40' },
+  LOCALIZER: { label: 'LOC', color: 'bg-slate-700/30 text-slate-400 border-slate-700/50' },
 }
+
+const ALL_SERIES_TYPES: SeriesType[] = [
+  'SAX_CINE',
+  'LAX_4CH',
+  'LAX_2CH',
+  'LAX_3CH',
+  'LGE',
+  'T1_MAP',
+  'T2_MAP',
+  'T2_STAR',
+  'FLOW_AO',
+  'FLOW_MPA',
+  'PERFUSION',
+  'ANATOMY',
+  'LOCALIZER',
+]
 
 export const SeriesSidebar: React.FC<SeriesSidebarProps> = ({
   cmrCase,
   activeSeriesId,
   onSelectSeries,
+  onReclassifySeries,
   onUpdatePatient,
   onDropDicomFiles,
   lang,
@@ -61,45 +81,104 @@ export const SeriesSidebar: React.FC<SeriesSidebarProps> = ({
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
-      className={`no-print w-56 xl:w-60 shrink-0 bg-[#0D1117] border-r border-slate-800/90 flex flex-col overflow-hidden transition-colors ${
+      className={`no-print w-60 xl:w-64 shrink-0 bg-[#0D1117] border-r border-slate-800/90 flex flex-col overflow-hidden transition-colors ${
         dragging ? 'ring-2 ring-inset ring-teal-400 bg-teal-950/20' : ''
       }`}
     >
-      {/* Series Stack List */}
+      {/* cvi42-style Series Filmstrip Header */}
       <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
           {t.sidebar.seriesTitle}
         </span>
-        <span className="text-[10px] font-mono-num text-slate-500">{cmrCase.series.length}</span>
+        <span className="text-[10px] font-mono-num text-teal-400 bg-teal-500/10 px-1.5 py-0.5 rounded">
+          {cmrCase.series.length}
+        </span>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+      {/* Live Thumbnail Filmstrip */}
+      <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {cmrCase.series.map((ser) => {
           const active = ser.id === activeSeriesId
-          const badge = SERIES_BADGE[ser.type]
+          const badge = SERIES_BADGE[ser.type] ?? SERIES_BADGE.ANATOMY
           return (
-            <button
+            <div
               key={ser.id}
-              id={`series-item-${ser.type.toLowerCase()}`}
+              id={`series-item-${ser.type.toLowerCase()}-${ser.id}`}
               onClick={() => onSelectSeries(ser)}
-              className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer flex items-center gap-2.5 ${
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  onSelectSeries(ser)
+                }
+              }}
+              className={`w-full text-left p-1.5 rounded-lg border transition-colors cursor-pointer flex items-center gap-2 ${
                 active
-                  ? 'bg-[#17212B] border-teal-500/45 text-slate-100'
-                  : 'bg-transparent border-transparent hover:bg-[#131922] text-slate-300'
+                  ? 'bg-[#16202B] border-teal-500/55 text-slate-100 shadow-sm'
+                  : 'bg-[#0B0F15]/70 border-slate-800/60 hover:bg-[#131922] hover:border-slate-700 text-slate-300'
               }`}
             >
-              <span
-                className={`text-[9.5px] font-mono-num font-bold px-1.5 py-1 rounded border shrink-0 w-10 text-center ${badge.color}`}
-              >
-                {badge.label}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-medium truncate">{ser.title}</div>
-                <div className="text-[10px] font-mono-num text-slate-500 truncate">
-                  {ser.sliceCount} {t.sidebar.slices} • {ser.phaseCount} {t.sidebar.phases}
+              {/* Miniature Real MRI Thumbnail or Clinical Tag */}
+              {ser.thumbnailDataUrl ? (
+                <div className="relative w-11 h-11 rounded overflow-hidden border border-slate-700/80 bg-black shrink-0">
+                  <img
+                    src={ser.thumbnailDataUrl}
+                    alt={ser.title}
+                    className="w-full h-full object-cover"
+                  />
+                  <span
+                    className={`absolute bottom-0 inset-x-0 text-[8px] font-mono-num font-bold text-center leading-tight py-[1px] bg-slate-950/85 ${
+                      ser.type === 'SAX_CINE'
+                        ? 'text-red-300'
+                        : ser.type === 'LGE'
+                          ? 'text-orange-300'
+                          : 'text-teal-300'
+                    }`}
+                  >
+                    {badge.label}
+                  </span>
                 </div>
+              ) : (
+                <span
+                  className={`text-[9.5px] font-mono-num font-bold px-1.5 py-2.5 rounded border shrink-0 w-11 text-center ${badge.color}`}
+                >
+                  {badge.label}
+                </span>
+              )}
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11.5px] font-medium truncate leading-tight">{ser.title}</span>
+                </div>
+                <div className="text-[10px] font-mono-num text-slate-500 flex items-center justify-between mt-0.5">
+                  <span>
+                    {ser.sliceCount}×{ser.phaseCount}
+                  </span>
+                  <span>{ser.sliceThicknessMm}mm</span>
+                </div>
+                {/* Active series quick cvi42 sequence re-tagger */}
+                {active && (
+                  <div
+                    className="mt-1 flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <select
+                      aria-label="Sequence classification"
+                      value={ser.type}
+                      onChange={(e) => onReclassifySeries(ser.id, e.target.value as SeriesType)}
+                      className="w-full bg-[#0A0E14] border border-slate-700/80 rounded px-1.5 py-0.5 text-[9.5px] font-mono-num text-teal-300 outline-none focus:border-teal-400 cursor-pointer"
+                    >
+                      {ALL_SERIES_TYPES.map((st) => (
+                        <option key={st} value={st}>
+                          Tag: {SERIES_BADGE[st].label} ({st})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
-            </button>
+            </div>
           )
         })}
       </div>
@@ -110,10 +189,10 @@ export const SeriesSidebar: React.FC<SeriesSidebarProps> = ({
           <UploadCloud className="w-4 h-4 text-teal-400 mx-auto mb-1" />
           <div className="text-[10px] text-slate-400 leading-snug">
             {lang === 'id'
-              ? 'Tarik file, folder DICOM, atau .zip ke mana saja di layar'
-              : 'Drop DICOM files, folder, or .zip anywhere on screen'}
+              ? 'Tarik file, folder DICOM, atau .zip ke mana saja'
+              : 'Drop DICOM files, folder, or .zip anywhere'}
           </div>
-          <div className="mt-2 grid grid-cols-2 gap-1">
+          <div className="mt-1.5 grid grid-cols-2 gap-1">
             <button
               type="button"
               onClick={() => sidebarFileRef.current?.click()}

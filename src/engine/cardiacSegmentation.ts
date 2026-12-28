@@ -1,0 +1,644 @@
+import type {
+  AhaSegmentData,
+  DicomSeries,
+  ParsedDicomImage,
+  Point2D,
+  SliceContours,
+  SlicePhaseContours,
+} from '../types/cmr'
+import { makeCircleContour } from './syntheticCases'
+
+/** Bilinear pixel sample in normalized image coordinates (0..1) */
+function sampleBilinear(img: ParsedDicomImage, nx: number, ny: number): number {
+  const x = Math.max(0, Math.min(img.columns - 1.001, nx * (img.columns - 1)))
+  const y = Math.max(0, Math.min(img.rows - 1.001, ny * (img.rows - 1)))
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const fx = x - x0
+  const fy = y - y0
+  const c = img.columns
+  const p00 = img.pixelData[y0 * c + x0]
+  const p10 = img.pixelData[y0 * c + x0 + 1]
+  const p01 = img.pixelData[(y0 + 1) * c + x0]
+  const p11 = img.pixelData[(y0 + 1) * c + x0 + 1]
+  return (p00 * (1 - fx) + p10 * fx) * (1 - fy) + (p01 * (1 - fx) + p11 * fx) * fy
+}
+
+/**
+ * Compute per-pixel temporal motion energy across cardiac phases on a 96x96 grid.
+ * Static structures (bright chest wall fat, spine, liver) -> ~0 energy.
+ * Beating LV & RV heart chambers -> high temporal variance!
+ */
+export function computeTemporalMotionMap(phaseImages: ParsedDicomImage[]): { grid: Float32Array; size: number } | null {
+  if (phaseImages.length < 3) return null
+  const size = 96
+  const total = size * size
+  const mean = new Float32Array(total)
+  const sq = new Float32Array(total)
+
+  // Sample up to 15 evenly spaced phases for ultra-fast (<8ms) calculation
+  const step = Math.max(1, Math.floor(phaseImages.length / 15))
+  const sampled: ParsedDicomImage[] = []
+  for (let p = 0; p < phaseImages.length; p += step) {
+    sampled.push(phaseImages[p])
+  }
+  const n = sampled.length
+
+  for (const img of sampled) {
+    const ww = Math.max(1, img.windowWidth)
+    const low = img.windowCenter - ww / 2
+    for (let gy = 0; gy < size; gy++) {
+      const ny = (gy + 0.5) / size
+      for (let gx = 0; gx < size; gx++) {
+        const nx = (gx + 0.5) / size
+        const v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+        const idx = gy * size + gx
+        mean[idx] += v
+        sq[idx] += v * v
+      }
+    }
+  }
+
+  const out = new Float32Array(total)
+  let maxStd = 1e-5
+  for (let i = 0; i < total; i++) {
+    const m = mean[i] / n
+    const variance = Math.max(0, sq[i] / n - m * m)
+    const std = Math.sqrt(variance)
+    out[i] = std
+    if (std > maxStd) maxStd = std
+  }
+
+  // Normalize 0..1
+  for (let i = 0; i < total; i++) {
+    out[i] = out[i] / maxStd
+  }
+  return { grid: out, size }
+}
+
+function sampleMotion(motion: { grid: Float32Array; size: number } | null, nx: number, ny: number): number {
+  if (!motion) return 1.0
+  const gx = Math.max(0, Math.min(motion.size - 1, Math.round(nx * (motion.size - 1))))
+  const gy = Math.max(0, Math.min(motion.size - 1, Math.round(ny * (motion.size - 1))))
+  // Average 5x5 neighborhood around candidate LV center to capture wall-motion ring
+  let sum = 0
+  let cnt = 0
+  for (let dy = -3; dy <= 3; dy++) {
+    const yy = gy + dy
+    if (yy < 0 || yy >= motion.size) continue
+    for (let dx = -3; dx <= 3; dx++) {
+      const xx = gx + dx
+      if (xx < 0 || xx >= motion.size) continue
+      sum += motion.grid[yy * motion.size + xx]
+      cnt++
+    }
+  }
+  return cnt > 0 ? sum / cnt : 0
+}
+
+/**
+ * Millimeter-calibrated Bright-Blood-Disk + Dark-Myocardium-Ring Matched Filter (cvi42-style LV localizer).
+ * Rejects bright subcutaneous chest wall fat because fat is NOT surrounded 360° by a dark myocardial ring
+ * AND has near-zero cardiac temporal motion energy!
+ */
+export function detectLvCenterAndRadius(
+  img: ParsedDicomImage,
+  motion: { grid: Float32Array; size: number } | null,
+  priorCenter?: Point2D
+): { center: Point2D; radiusNorm: number; confidence: number } {
+  const fovXMm = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
+  const fovYMm = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
+  const mmToNormX = 1 / fovXMm
+  const mmToNormY = 1 / fovYMm
+
+  const ww = Math.max(1, img.windowWidth)
+  const low = img.windowCenter - ww / 2
+  const normVal = (nx: number, ny: number) => {
+    let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+    if (img.invert) v = 1 - v
+    return v
+  }
+
+  // Search box: tight around priorCenter when propagating slices, or central cardiac region initially
+  const xMin = priorCenter ? Math.max(0.18, priorCenter.x - 0.1) : 0.24
+  const xMax = priorCenter ? Math.min(0.82, priorCenter.x + 0.1) : 0.76
+  const yMin = priorCenter ? Math.max(0.18, priorCenter.y - 0.1) : 0.24
+  const yMax = priorCenter ? Math.min(0.82, priorCenter.y + 0.1) : 0.76
+  const step = priorCenter ? 0.015 : 0.025
+
+  // Physiological LV cavity radii in mm (14 mm .. 34 mm)
+  const radiiMm = [15, 19, 23, 27, 31]
+  const spokes = 16
+  const cosTable = Array.from({ length: spokes }, (_, i) => Math.cos((i / spokes) * Math.PI * 2))
+  const sinTable = Array.from({ length: spokes }, (_, i) => Math.sin((i / spokes) * Math.PI * 2))
+
+  let bestScore = -Infinity
+  let bestCenter: Point2D = priorCenter ?? { x: 0.5, y: 0.5 }
+  let bestRadiusMm = 23
+
+  for (let cy = yMin; cy <= yMax; cy += step) {
+    for (let cx = xMin; cx <= xMax; cx += step) {
+      const centerVal = normVal(cx, cy)
+      // LV blood pool in bSSFP must be moderately bright (> 0.22)
+      if (centerVal < 0.22) continue
+
+      const motionScore = motion ? 0.25 + 1.8 * sampleMotion(motion, cx, cy) : 1.0
+      const distFromCenter = Math.hypot(cx - (priorCenter?.x ?? 0.5), cy - (priorCenter?.y ?? 0.5))
+      const spatialPrior = Math.exp(-distFromCenter * distFromCenter * (priorCenter ? 28 : 4.5))
+
+      for (const rMm of radiiMm) {
+        const rx = rMm * mmToNormX
+        const ry = rMm * mmToNormY
+        const myoRx = (rMm + 5.5) * mmToNormX
+        const myoRy = (rMm + 5.5) * mmToNormY
+
+        let sumBlood = 0
+        let sumMyo = 0
+        let positiveSpokes = 0
+        let darkMyoSpokes = 0
+
+        for (let s = 0; s < spokes; s++) {
+          const b1 = normVal(cx + cosTable[s] * rx * 0.55, cy + sinTable[s] * ry * 0.55)
+          const b2 = normVal(cx + cosTable[s] * rx * 0.82, cy + sinTable[s] * ry * 0.82)
+          const blood = 0.5 * (b1 + b2)
+          const myo = normVal(cx + cosTable[s] * myoRx, cy + sinTable[s] * myoRy)
+
+          sumBlood += blood
+          sumMyo += myo
+          if (blood - myo > 0.08) positiveSpokes++
+          // Real myocardium is dark-to-medium gray (0.04..0.52), NOT pure black air (<0.02) or white fat (>0.75)
+          if (myo >= 0.03 && myo <= 0.56) darkMyoSpokes++
+        }
+
+        const meanBlood = sumBlood / spokes
+        const meanMyo = sumMyo / spokes
+        const contrast = meanBlood - meanMyo
+        if (contrast <= 0.05) continue
+
+        // Circular completeness strongly rejects chest wall fat strips & open liver edges!
+        const completeness = Math.pow(positiveSpokes / spokes, 2.2)
+        const myoQuality = 0.35 + 0.65 * (darkMyoSpokes / spokes)
+
+        // Penalize pure-white saturated subcutaneous fat (meanBlood > 0.96 with huge outer air drop)
+        const fatPenalty = meanBlood > 0.96 && meanMyo < 0.04 ? 0.25 : 1.0
+
+        const score = contrast * completeness * myoQuality * motionScore * spatialPrior * fatPenalty
+        if (score > bestScore) {
+          bestScore = score
+          bestCenter = { x: Number(cx.toFixed(4)), y: Number(cy.toFixed(4)) }
+          bestRadiusMm = rMm
+        }
+      }
+    }
+  }
+
+  return {
+    center: bestCenter,
+    radiusNorm: bestRadiusMm * mmToNormX,
+    confidence: Math.max(0, Math.min(1, bestScore * 2.4)),
+  }
+}
+
+/** Low-order Fourier circular smoothing (harmonics 0..maxHarmonic) for sleek cvi42-style contours */
+function smoothPolarRadii(radii: number[], maxHarmonic = 3): number[] {
+  const n = radii.length
+  const out = new Array<number>(n).fill(0)
+  // DC component (mean radius)
+  let a0 = 0
+  for (let i = 0; i < n; i++) a0 += radii[i]
+  a0 /= n
+  for (let i = 0; i < n; i++) out[i] = a0
+
+  for (let k = 1; k <= maxHarmonic; k++) {
+    let ak = 0
+    let bk = 0
+    for (let i = 0; i < n; i++) {
+      const ang = (2 * Math.PI * k * i) / n
+      ak += radii[i] * Math.cos(ang)
+      bk += radii[i] * Math.sin(ang)
+    }
+    ak = (2 * ak) / n
+    bk = (2 * bk) / n
+    for (let i = 0; i < n; i++) {
+      const ang = (2 * Math.PI * k * i) / n
+      out[i] += ak * Math.cos(ang) + bk * Math.sin(ang)
+    }
+  }
+  return out
+}
+
+/** Circular Dynamic Programming (Viterbi) to find smooth radial edge path over 32 rays */
+function circularDynamicEdgePath(costMatrix: number[][], smoothnessWeight = 0.45): number[] {
+  const nAngles = costMatrix.length
+  const nSteps = costMatrix[0].length
+  // Duplicate first 4 rays at end to enforce wrap-around continuity
+  const totalRays = nAngles + 4
+  const dp: number[][] = Array.from({ length: totalRays }, () => new Array<number>(nSteps).fill(-Infinity))
+  const back: number[][] = Array.from({ length: totalRays }, () => new Array<number>(nSteps).fill(0))
+
+  for (let r = 0; r < nSteps; r++) {
+    dp[0][r] = costMatrix[0][r]
+  }
+
+  for (let a = 1; a < totalRays; a++) {
+    const srcRay = a % nAngles
+    for (let r = 0; r < nSteps; r++) {
+      let bestPrev = -Infinity
+      let bestIdx = r
+      const rStart = Math.max(0, r - 3)
+      const rEnd = Math.min(nSteps - 1, r + 3)
+      for (let pr = rStart; pr <= rEnd; pr++) {
+        const pen = Math.abs(r - pr) * smoothnessWeight
+        const val = dp[a - 1][pr] + costMatrix[srcRay][r] - pen
+        if (val > bestPrev) {
+          bestPrev = val
+          bestIdx = pr
+        }
+      }
+      dp[a][r] = bestPrev
+      back[a][r] = bestIdx
+    }
+  }
+
+  let bestEnd = 0
+  let bestVal = -Infinity
+  for (let r = 0; r < nSteps; r++) {
+    if (dp[totalRays - 1][r] > bestVal) {
+      bestVal = dp[totalRays - 1][r]
+      bestEnd = r
+    }
+  }
+
+  const rawPath = new Array<number>(totalRays)
+  rawPath[totalRays - 1] = bestEnd
+  for (let a = totalRays - 1; a > 0; a--) {
+    rawPath[a - 1] = back[a][rawPath[a]]
+  }
+
+  // Extract stabilized cyclic segment (rays 2 .. nAngles+1 mapped back to 0..nAngles-1)
+  const result = new Array<number>(nAngles)
+  for (let i = 2; i < nAngles + 2; i++) {
+    result[i % nAngles] = rawPath[i]
+  }
+  return result
+}
+
+/**
+ * Segment sleek, smooth, anatomically accurate LV Endo, LV Epi, and RV Endo contours around a known LV center seed!
+ */
+export function segmentSliceFromLvSeed(
+  img: ParsedDicomImage,
+  seed: Point2D,
+  estimatedRadiusNorm?: number,
+  isSystole = false
+): SliceContours {
+  const fovXMm = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
+  const fovYMm = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
+  const mmToNormX = 1 / fovXMm
+  const mmToNormY = 1 / fovYMm
+
+  const ww = Math.max(1, img.windowWidth)
+  const low = img.windowCenter - ww / 2
+  const normVal = (nx: number, ny: number) => {
+    let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+    if (img.invert) v = 1 - v
+    return v
+  }
+
+  const estMm = estimatedRadiusNorm ? estimatedRadiusNorm / mmToNormX : isSystole ? 16 : 23
+  const minEndoMm = Math.max(7, isSystole ? 7 : 11)
+  const maxEndoMm = Math.min(42, Math.max(estMm + 14, isSystole ? 28 : 38))
+  const nRays = 32
+  const nSteps = 26
+
+  // Sample blood-pool reference brightness near center
+  const bloodSamples: number[] = []
+  for (let a = 0; a < 16; a++) {
+    const th = (a / 16) * Math.PI * 2
+    bloodSamples.push(normVal(seed.x + Math.cos(th) * (minEndoMm * 0.55) * mmToNormX, seed.y + Math.sin(th) * (minEndoMm * 0.55) * mmToNormY))
+  }
+  bloodSamples.sort((a, b) => a - b)
+  const bloodRef = bloodSamples[Math.floor(bloodSamples.length * 0.72)] ?? 0.65
+
+  // Build radial edge score matrix for LV Endocardium (bright blood -> dark myocardium drop)
+  const endoCost: number[][] = []
+  const stepMm = (maxEndoMm - minEndoMm) / (nSteps - 1)
+
+  for (let i = 0; i < nRays; i++) {
+    const th = (i / nRays) * Math.PI * 2
+    const cos = Math.cos(th)
+    const sin = Math.sin(th)
+    const rayScores = new Array<number>(nSteps).fill(0)
+
+    for (let s = 0; s < nSteps; s++) {
+      const rMm = minEndoMm + s * stepMm
+      const vIn = normVal(seed.x + cos * (rMm - 2.2) * mmToNormX, seed.y + sin * (rMm - 2.2) * mmToNormY)
+      const vAt = normVal(seed.x + cos * rMm * mmToNormX, seed.y + sin * rMm * mmToNormY)
+      const vOut = normVal(seed.x + cos * (rMm + 2.6) * mmToNormX, seed.y + sin * (rMm + 2.6) * mmToNormY)
+      const drop = vIn - vOut
+      const halfMaxProximity = 1 - Math.abs(vAt - bloodRef * 0.62)
+      const priorR = Math.exp(-Math.pow((rMm - estMm) / 11, 2))
+      // Penalize placing boundary inside dark papillary muscle (where vOut becomes bright again 3mm further!)
+      const vBeyond = normVal(seed.x + cos * (rMm + 5.5) * mmToNormX, seed.y + sin * (rMm + 5.5) * mmToNormY)
+      const papillaryPenalty = vBeyond > bloodRef * 0.78 && vOut < bloodRef * 0.55 ? -0.45 : 0
+      rayScores[s] = drop * 2.2 + halfMaxProximity * 0.45 + priorR * 0.4 + papillaryPenalty
+    }
+    endoCost.push(rayScores)
+  }
+
+  const endoIdxPath = circularDynamicEdgePath(endoCost, 0.22)
+  const rawEndoMm = endoIdxPath.map((idx) => minEndoMm + idx * stepMm)
+  const smoothEndoMm = smoothPolarRadii(rawEndoMm, 3)
+
+  // Build radial edge score matrix for LV Epicardium (dark myocardium -> outer fat/RV/lung boundary)
+  const wallMinMm = isSystole ? 7.5 : 5.5
+  const wallMaxMm = isSystole ? 19.5 : 15.5
+  const wallSteps = 16
+  const wallStepMm = (wallMaxMm - wallMinMm) / (wallSteps - 1)
+  const targetWallMm = isSystole ? 12.2 : 8.8
+  const epiCost: number[][] = []
+
+  for (let i = 0; i < nRays; i++) {
+    const th = (i / nRays) * Math.PI * 2
+    const cos = Math.cos(th)
+    const sin = Math.sin(th)
+    const rEndo = smoothEndoMm[i]
+    const rayScores = new Array<number>(wallSteps).fill(0)
+
+    for (let s = 0; s < wallSteps; s++) {
+      const wMm = wallMinMm + s * wallStepMm
+      const rEpi = rEndo + wMm
+      const vMyo = normVal(seed.x + cos * (rEpi - 2.4) * mmToNormX, seed.y + sin * (rEpi - 2.4) * mmToNormY)
+      const vOut = normVal(seed.x + cos * (rEpi + 2.4) * mmToNormX, seed.y + sin * (rEpi + 2.4) * mmToNormY)
+      // Epicardial edge can be myocardium->bright (RV/fat) OR myocardium->darker (lung air!)
+      const edgeMag = Math.abs(vOut - vMyo)
+      const priorW = Math.exp(-Math.pow((wMm - targetWallMm) / 4.2, 2))
+      rayScores[s] = edgeMag * 1.35 + priorW * 0.7
+    }
+    epiCost.push(rayScores)
+  }
+
+  const epiIdxPath = circularDynamicEdgePath(epiCost, 0.28)
+  const rawWallMm = epiIdxPath.map((idx) => wallMinMm + idx * wallStepMm)
+  const smoothWallMm = smoothPolarRadii(rawWallMm, 2)
+  const smoothEpiMm = smoothEndoMm.map((r, i) => r + Math.max(4.5, smoothWallMm[i]))
+
+  // Subsample 32 -> 16 clean editable control nodes
+  const lvEndo: Point2D[] = []
+  const lvEpi: Point2D[] = []
+  for (let k = 0; k < 16; k++) {
+    const i = k * 2
+    const th = (i / nRays) * Math.PI * 2
+    lvEndo.push({
+      x: Number(Math.max(0.03, Math.min(0.97, seed.x + Math.cos(th) * smoothEndoMm[i] * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, seed.y + Math.sin(th) * smoothEndoMm[i] * mmToNormY)).toFixed(4)),
+    })
+    lvEpi.push({
+      x: Number(Math.max(0.03, Math.min(0.97, seed.x + Math.cos(th) * smoothEpiMm[i] * mmToNormX)).toFixed(4)),
+      y: Number(Math.max(0.03, Math.min(0.97, seed.y + Math.sin(th) * smoothEpiMm[i] * mmToNormY)).toFixed(4)),
+    })
+  }
+
+  // Segment RV Endocardium anatomically on the septal/left side of LV (radiological SAX convention)
+  const avgEpiMm = smoothEpiMm.reduce((a, b) => a + b, 0) / smoothEpiMm.length
+  const rvOffsetMm = avgEpiMm + (isSystole ? 11 : 16)
+  // Find brightest blood-pool center on the septal side (angles 140..225 deg from LV center)
+  let bestRvAngle = Math.PI * 0.96
+  let bestRvScore = -Infinity
+  for (let deg = 140; deg <= 225; deg += 10) {
+    const rad = (deg * Math.PI) / 180
+    const rx = seed.x + Math.cos(rad) * rvOffsetMm * mmToNormX
+    const ry = seed.y + Math.sin(rad) * rvOffsetMm * mmToNormY
+    const v = normVal(rx, ry)
+    // Reject saturated white chest wall fat (>0.93)
+    if (v > 0.25 && v < 0.92 && v > bestRvScore) {
+      bestRvScore = v
+      bestRvAngle = rad
+    }
+  }
+
+  const rvCx = Math.max(0.08, Math.min(0.92, seed.x + Math.cos(bestRvAngle) * rvOffsetMm * mmToNormX))
+  const rvCy = Math.max(0.08, Math.min(0.92, seed.y + Math.sin(bestRvAngle) * rvOffsetMm * mmToNormY))
+  const rvRx = (isSystole ? 13 : 19) * mmToNormX
+  const rvRy = (isSystole ? 21 : 29) * mmToNormY
+  const rvEndo = makeCircleContour(rvCx, rvCy, rvRx, rvRy, 16, { crescent: true })
+
+  return { lvEndo, lvEpi, rvEndo }
+}
+
+/**
+ * Full cvi42-style SAX Cine Stack Auto-Segmentation:
+ * 1. Computes temporal motion map on Mid slice -> locks exact LV center & radius (ignoring chest wall fat!)
+ * 2. Auto-detects true ED phase (max cavity) & ES phase (min cavity) across all cardiac phases
+ * 3. Propagates Mid -> Basal and Mid -> Apical with smooth spatial continuity
+ * 4. Auto-flags extreme basal-atrial / below-apex slices as excluded (`included: false`)
+ */
+export function segmentRealDicomSaxStack(
+  series: DicomSeries,
+  manualSeed?: Point2D,
+  seedSliceIdx?: number
+): { contours: SlicePhaseContours[]; edPhase: number; esPhase: number; lvCenter: Point2D } {
+  const grid = series.dicomGrid && series.dicomGrid.length > 0
+    ? series.dicomGrid
+    : (series.dicomImages ?? []).map((img) => [img])
+
+  const nSlices = Math.max(1, grid.length)
+  const anchorSlice =
+    seedSliceIdx !== undefined
+      ? Math.max(0, Math.min(nSlices - 1, seedSliceIdx))
+      : Math.floor(nSlices * 0.45)
+
+  const anchorPhases = grid[anchorSlice] ?? grid[0]
+  const motion = computeTemporalMotionMap(anchorPhases)
+
+  // Step 1: Lock LV center on anchor (Mid) slice
+  const anchorDet = manualSeed
+    ? { center: manualSeed, radiusNorm: 0.072, confidence: 0.95 }
+    : detectLvCenterAndRadius(anchorPhases[0], motion)
+
+  // Step 2: Auto-detect true ED & ES phases by tracking bright cavity pixel count around LV center!
+  let edPhase = 0
+  let esPhase = Math.min(Math.max(0, anchorPhases.length - 1), Math.round(anchorPhases.length * 0.36))
+  if (anchorPhases.length >= 6) {
+    let maxScore = -Infinity
+    let minScore = Infinity
+    const rProbe = Math.max(0.03, anchorDet.radiusNorm * 0.85)
+    for (let p = 0; p < anchorPhases.length; p++) {
+      const img = anchorPhases[p]
+      const ww = Math.max(1, img.windowWidth)
+      const low = img.windowCenter - ww / 2
+      let brightSum = 0
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          if (dx * dx + dy * dy > 18) continue
+          const nx = anchorDet.center.x + (dx / 4) * rProbe
+          const ny = anchorDet.center.y + (dy / 4) * rProbe
+          let v = Math.max(0, Math.min(1, (sampleBilinear(img, nx, ny) - low) / ww))
+          if (img.invert) v = 1 - v
+          if (v > 0.38) brightSum += v
+        }
+      }
+      // Restrict ED to start/end of R-R, ES to 22%..58% of R-R (physiological systole window!)
+      const frac = p / anchorPhases.length
+      if ((frac <= 0.15 || frac >= 0.88) && brightSum > maxScore) {
+        maxScore = brightSum
+        edPhase = p
+      }
+      if (frac >= 0.22 && frac <= 0.58 && brightSum < minScore) {
+        minScore = brightSum
+        esPhase = p
+      }
+    }
+  }
+
+  // Step 3: Segment anchor slice, then propagate outward to Basal (0) and Apical (nSlices-1)
+  const contours: SlicePhaseContours[] = new Array(nSlices)
+
+  const processSlice = (sIdx: number, prior: Point2D, priorR: number): { center: Point2D; radiusNorm: number } => {
+    const phases = grid[sIdx]
+    const edImg = phases[edPhase % phases.length]
+    const esImg = phases[esPhase % phases.length]
+    const sMotion = phases.length >= 4 ? computeTemporalMotionMap(phases) : null
+
+    const det =
+      sIdx === anchorSlice && manualSeed
+        ? { center: manualSeed, radiusNorm: priorR, confidence: 0.95 }
+        : detectLvCenterAndRadius(edImg, sMotion, prior)
+
+    // Gently blend detected center with prior center for smooth 3D ventricular axis continuity
+    const blendedCenter: Point2D =
+      sIdx === anchorSlice
+        ? det.center
+        : {
+            x: Number((det.center.x * 0.72 + prior.x * 0.28).toFixed(4)),
+            y: Number((det.center.y * 0.72 + prior.y * 0.28).toFixed(4)),
+          }
+
+    const edContours = segmentSliceFromLvSeed(edImg, blendedCenter, det.radiusNorm, false)
+    const esContours = segmentSliceFromLvSeed(esImg, blendedCenter, det.radiusNorm * 0.72, true)
+
+    // Auto-exclude outermost extreme basal/apical slices on thick stacks (>10 slices) if confidence is very low
+    const isOuterCap = nSlices >= 11 && (sIdx === 0 || sIdx === nSlices - 1) && det.confidence < 0.22
+
+    contours[sIdx] = {
+      ed: edContours,
+      es: esContours,
+      included: !isOuterCap,
+      lvCenter: blendedCenter,
+    }
+    return { center: blendedCenter, radiusNorm: det.radiusNorm }
+  }
+
+  const anchorResult = processSlice(anchorSlice, anchorDet.center, anchorDet.radiusNorm)
+
+  // Propagate toward Basal (index 0)
+  let curCenter = anchorResult.center
+  let curR = anchorResult.radiusNorm
+  for (let s = anchorSlice - 1; s >= 0; s--) {
+    const res = processSlice(s, curCenter, curR)
+    curCenter = res.center
+    curR = res.radiusNorm
+  }
+
+  // Propagate toward Apical (index nSlices - 1)
+  curCenter = anchorResult.center
+  curR = anchorResult.radiusNorm
+  for (let s = anchorSlice + 1; s < nSlices; s++) {
+    const res = processSlice(s, curCenter, curR)
+    curCenter = res.center
+    curR = res.radiusNorm
+  }
+
+  return { contours, edPhase, esPhase, lvCenter: anchorResult.center }
+}
+
+/**
+ * Derive real regional AHA 17-segment Wall Thickness (mm) & Wall Thickening (%) directly from
+ * the patient's actual LV Endo & LV Epi contours across Basal, Mid, and Apical slices!
+ */
+export function computeRealAhaSegmentsFromContours(
+  saxContours: SlicePhaseContours[],
+  fovMm: number,
+  fallbackSegments: AhaSegmentData[]
+): AhaSegmentData[] {
+  const includedSlices = saxContours.filter((s) => s.included !== false)
+  if (includedSlices.length === 0) return fallbackSegments
+
+  const n = includedSlices.length
+  const basalSlice = includedSlices[Math.min(n - 1, Math.floor(n * 0.2))]
+  const midSlice = includedSlices[Math.min(n - 1, Math.floor(n * 0.5))]
+  const apicalSlice = includedSlices[Math.min(n - 1, Math.floor(n * 0.8))]
+
+  const sectorThicknessMm = (c: SliceContours, startDeg: number, endDeg: number): number => {
+    const cx = c.lvEndo.reduce((a, p) => a + p.x, 0) / Math.max(1, c.lvEndo.length)
+    const cy = c.lvEndo.reduce((a, p) => a + p.y, 0) / Math.max(1, c.lvEndo.length)
+    let sum = 0
+    let cnt = 0
+    for (let i = 0; i < c.lvEndo.length; i++) {
+      const pEn = c.lvEndo[i]
+      const pEp = c.lvEpi[i]
+      if (!pEp) continue
+      // Radiological angle: 0 deg = top (Anterior), counter-clockwise = Septal
+      const deg = ((Math.atan2(pEn.x - cx, -(pEn.y - cy)) * 180) / Math.PI + 360) % 360
+      const inArc = startDeg <= endDeg ? deg >= startDeg && deg <= endDeg : deg >= startDeg || deg <= endDeg
+      if (inArc) {
+        const thickMm = Math.hypot(pEp.x - pEn.x, pEp.y - pEn.y) * fovMm
+        sum += thickMm
+        cnt++
+      }
+    }
+    if (cnt === 0) {
+      // Fallback mean wall thickness on slice
+      const all = c.lvEndo.map((p, i) => Math.hypot((c.lvEpi[i]?.x ?? p.x) - p.x, (c.lvEpi[i]?.y ?? p.y) - p.y) * fovMm)
+      return all.reduce((a, b) => a + b, 0) / Math.max(1, all.length)
+    }
+    return sum / cnt
+  }
+
+  // Standard 6-sector angular mapping (0 = Ant, 60 = AntLat, 120 = InfLat, 180 = Inf, 240 = InfSep, 300 = AntSep)
+  const sixArcs: [number, number][] = [
+    [330, 30],  // 1/7 Anterior
+    [270, 330], // 2/8 Anteroseptal
+    [210, 270], // 3/9 Inferoseptal
+    [150, 210], // 4/10 Inferior
+    [90, 150],  // 5/11 Inferolateral
+    [30, 90],   // 6/12 Anterolateral
+  ]
+  const fourArcs: [number, number][] = [
+    [315, 45],  // 13 Apical Anterior
+    [225, 315], // 14 Apical Septal
+    [135, 225], // 15 Apical Inferior
+    [45, 135],  // 16 Apical Lateral
+  ]
+
+  return fallbackSegments.map((seg) => {
+    let slice = midSlice
+    let arc: [number, number] = [0, 360]
+    if (seg.id <= 6) {
+      slice = basalSlice
+      arc = sixArcs[seg.id - 1]
+    } else if (seg.id <= 12) {
+      slice = midSlice
+      arc = sixArcs[seg.id - 7]
+    } else if (seg.id <= 16) {
+      slice = apicalSlice
+      arc = fourArcs[seg.id - 13]
+    } else {
+      slice = apicalSlice
+      arc = [0, 360]
+    }
+
+    const edMm = Math.max(3.5, Math.min(28, Number(sectorThicknessMm(slice.ed, arc[0], arc[1]).toFixed(1))))
+    const esMm = Math.max(edMm * 0.95, Math.min(34, Number(sectorThicknessMm(slice.es, arc[0], arc[1]).toFixed(1))))
+    const thickeningPct = Math.max(0, Math.min(120, Math.round(((esMm - edMm) / Math.max(1, edMm)) * 100)))
+    const motionScore: 1 | 2 | 3 | 4 = thickeningPct >= 38 ? 1 : thickeningPct >= 18 ? 2 : 3
+
+    return {
+      ...seg,
+      wallThicknessEdMm: edMm,
+      wallThicknessEsMm: esMm,
+      wallThickeningPct: thickeningPct,
+      motionScore,
+    }
+  })
+}

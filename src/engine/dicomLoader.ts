@@ -5,11 +5,14 @@ import type {
   CmrCase,
   DicomSeries,
   ParsedDicomImage,
-  Point2D,
   SeriesType,
   SlicePhaseContours,
 } from '../types/cmr'
-import { SYNTHETIC_CMR_CASES, makeCircleContour } from './syntheticCases'
+import { SYNTHETIC_CMR_CASES } from './syntheticCases'
+import {
+  computeRealAhaSegmentsFromContours,
+  segmentRealDicomSaxStack,
+} from './cardiacSegmentation'
 
 export interface DicomLoadResult {
   cmrCase: CmrCase
@@ -18,22 +21,114 @@ export interface DicomLoadResult {
   unsupportedSyntaxes: string[]
 }
 
-/** Classify a DICOM Series Description / Protocol Name into a standard CMR SeriesType */
-export function classifyCmrSeries(desc: string): SeriesType {
-  const s = desc.toLowerCase()
-  if (s.includes('4ch') || s.includes('4-ch') || s.includes('four') || s.includes('hla')) return 'LAX_4CH'
-  if (s.includes('2ch') || s.includes('2-ch') || s.includes('two') || s.includes('vla')) return 'LAX_2CH'
-  if (s.includes('3ch') || s.includes('3-ch') || s.includes('lvot') || s.includes('three')) return 'LAX_3CH'
-  if (s.includes('psir') || s.includes('lge') || s.includes('late') || s.includes('de_') || s.includes('viab') || s.includes('mde') || s.includes('ir_')) return 'LGE'
-  if (s.includes('t2*') || s.includes('t2star') || s.includes('iron') || s.includes('mge')) return 'T2_STAR'
-  if (s.includes('t1') || s.includes('molli') || s.includes('shmolli') || s.includes('ecv') || s.includes('sasha')) return 'T1_MAP'
-  if (s.includes('t2') || s.includes('stir') || s.includes('edema')) return 'T2_MAP'
-  if (s.includes('flow') || s.includes('pc_') || s.includes('venc') || s.includes('phase') || s.includes('qflow')) {
-    if (s.includes('mpa') || s.includes('pulm') || s.includes('pa')) return 'FLOW_MPA'
+/**
+ * Multi-vendor CMR Smart Sequence Classifier (GE SIGNA, Siemens MAGNETOM, Philips Ingenia, Canon)
+ * Combines SeriesDescription, ProtocolName, SequenceName, ImageType, InversionTime, sliceCount, and phaseCount!
+ */
+export function classifyCmrSeries(
+  desc: string,
+  meta?: { sliceCount?: number; phaseCount?: number; inversionTime?: number; sequenceName?: string; imageType?: string }
+): SeriesType {
+  const s = `${desc} ${meta?.sequenceName ?? ''} ${meta?.imageType ?? ''}`.toLowerCase()
+  const phases = meta?.phaseCount ?? 1
+  const slices = meta?.sliceCount ?? 1
+  const ti = meta?.inversionTime ?? 0
+
+  // 1. Localizers, Scouts, Calibration, Shimming (NEVER confuse with SAX Cine!)
+  if (
+    /\b(loc|loc_|scout|survey|3-?plane|3pl|asset|cal|calib|shim|b0|aah|localizer|smartplan|reference)\b/.test(s) ||
+    s.includes('3 plane') ||
+    s.includes('plane loc')
+  ) {
+    return 'LOCALIZER'
+  }
+
+  // 2. 2D Phase-Contrast Flow
+  if (
+    /\b(flow|qflow|venc|pc_|pc |phase contrast|fastcine pc|2d pc|aorta_pc|mpa_pc)\b/.test(s) ||
+    (s.includes('phase') && (s.includes('ao') || s.includes('mpa') || s.includes('pulm') || s.includes('vel')))
+  ) {
+    if (s.includes('mpa') || s.includes('pulm') || /\bpa\b/.test(s)) return 'FLOW_MPA'
     return 'FLOW_AO'
   }
-  if (s.includes('perf') || s.includes('stress') || s.includes('rest_perf')) return 'PERFUSION'
-  return 'SAX_CINE'
+
+  // 3. Long-Axis Cine Views (4CH / 2CH / 3CH / LVOT)
+  if (/(4\s*-?\s*ch|ch\s*-?\s*4|four\s*ch|\bhla\b|4chamber)/.test(s)) return 'LAX_4CH'
+  if (/(2\s*-?\s*ch|ch\s*-?\s*2|two\s*ch|\bvla\b|2chamber)/.test(s)) return 'LAX_2CH'
+  if (/(3\s*-?\s*ch|ch\s*-?\s*3|three\s*ch|\blvot\b|outflow|3chamber)/.test(s)) return 'LAX_3CH'
+
+  // 4. Parametric Mapping & Tissue Characterization
+  if (/(t2\s*\*|t2star|starmap|iron|mge|multi-?echo)/.test(s)) return 'T2_STAR'
+  if (/(molli|shmolli|smart1|sasha|t1\s*-?\s*map|native\s*t1|post\s*t1|\becv\b)/.test(s)) return 'T1_MAP'
+  if (/(t2\s*-?\s*map|t2prep|t2-prep|\bstir\b|triple\s*ir|edema|t2w\s*bb|t2\s*bb)/.test(s)) return 'T2_MAP'
+  if (
+    /(psir|\blge\b|\bmde\b|late\s*gad|viab|delay|scar|ir-?prep|mag_ir|phase\s*sens)/.test(s) ||
+    (ti >= 160 && ti <= 600 && phases <= 2)
+  ) {
+    return 'LGE'
+  }
+  if (/(perf|first\s*pass|stress|adenosine|regadenoson|fgre-?et|myoperf)/.test(s)) return 'PERFUSION'
+
+  // 5. Short-Axis Cine Stack (GE "SA Cine Function", "FIESTA SA", Siemens "SAX TrueFISP", Philips "BTFE SA")
+  if (
+    /(\bsax\b|\bsa\b|short\s*-?\s*axis|cine\s*func|sa\s*cine|fiesta\s*sa|btfe\s*sa|trufisp\s*sa|cine_sa)/.test(s)
+  ) {
+    return 'SAX_CINE'
+  }
+
+  // 6. Morphology / Anatomical Black-Blood / HASTE / Axial / Coronal / MRA
+  if (/(haste|ssfse|black\s*blood|double\s*ir|\bax\b|axial|\bcor\b|coronal|\bsag\b|sagittal|chest|thorax|mra|angio|fse|t1\s*bb)/.test(s)) {
+    return 'ANATOMY'
+  }
+
+  // 7. Physics fallback: multi-phase cine stacks with multiple slices are almost certainly SAX Cine!
+  if (phases >= 10 && slices >= 4) return 'SAX_CINE'
+  if (phases >= 10 && slices <= 3) return 'LAX_4CH'
+  return 'ANATOMY'
+}
+
+/** Generate a crisp 56x56 miniature grayscale thumbnail dataURL for the cvi42-style series filmstrip */
+function renderSeriesThumbnail(img: ParsedDicomImage): string | undefined {
+  if (typeof document === 'undefined') return undefined
+  try {
+    const thumbSize = 56
+    const off = document.createElement('canvas')
+    off.width = img.columns
+    off.height = img.rows
+    const octx = off.getContext('2d')
+    if (!octx) return undefined
+
+    const idata = octx.createImageData(img.columns, img.rows)
+    const d = idata.data
+    const ww = Math.max(1, img.windowWidth)
+    const low = img.windowCenter - ww / 2
+    for (let i = 0; i < img.pixelData.length; i++) {
+      let norm = Math.max(0, Math.min(1, (img.pixelData[i] - low) / ww))
+      if (img.invert) norm = 1 - norm
+      const v = Math.round(norm * 255)
+      const p = i * 4
+      d[p] = v
+      d[p + 1] = v
+      d[p + 2] = v
+      d[p + 3] = 255
+    }
+    octx.putImageData(idata, 0, 0)
+
+    const out = document.createElement('canvas')
+    out.width = thumbSize
+    out.height = thumbSize
+    const ctx = out.getContext('2d')
+    if (!ctx) return undefined
+    ctx.fillStyle = '#05070a'
+    ctx.fillRect(0, 0, thumbSize, thumbSize)
+    const scale = Math.min(thumbSize / Math.max(1, img.columns), thumbSize / Math.max(1, img.rows))
+    const w = img.columns * scale
+    const h = img.rows * scale
+    ctx.drawImage(off, (thumbSize - w) / 2, (thumbSize - h) / 2, w, h)
+    return out.toDataURL('image/jpeg', 0.72)
+  } catch {
+    return undefined
+  }
 }
 
 /** Recursively extract all File objects from a DragEvent (supports nested folders & multiple files!) */
@@ -417,8 +512,13 @@ function getSliceLocationRobust(dataSet: dicomParser.DataSet, fallback: number):
 export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResult> {
   interface RawEntry {
     seriesUid: string
+    seriesNumber: number
     seriesDesc: string
     protocol: string
+    sequenceName: string
+    imageType: string
+    inversionTime: number
+    nominalIntervalMs: number
     image: ParsedDicomImage
     patientName: string
     patientId: string
@@ -495,10 +595,25 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
       const rawSex = safeString(dataSet, 'x00100040', 'M').toUpperCase()
       const fieldVal = safeFloat(dataSet, 'x00180087', 1.5)
 
+      // Robust Heart Rate extraction: ignore 0 bpm (common on GE SIGNA!), check NominalInterval (0018,1062)
+      const rawHr = safeInt(dataSet, 'x00181088', 0)
+      const nominalIntervalMs = safeFloat(dataSet, 'x00181062', 0)
+      let validHr = 0
+      if (rawHr >= 25 && rawHr <= 220) {
+        validHr = rawHr
+      } else if (nominalIntervalMs >= 280 && nominalIntervalMs <= 2200) {
+        validHr = Math.round(60000 / nominalIntervalMs)
+      }
+
       const commonMeta = {
         seriesUid: safeString(dataSet, 'x0020000e', 'series-1'),
+        seriesNumber: safeInt(dataSet, 'x00200011', 999),
         seriesDesc: safeString(dataSet, 'x0008103e', item.name.replace(/\.(dcm|dicom|ima)$/i, '')),
         protocol: safeString(dataSet, 'x00181030', 'DICOM CMR'),
+        sequenceName: safeString(dataSet, 'x00180024', safeString(dataSet, 'x00180020', '')),
+        imageType: safeString(dataSet, 'x00080008', ''),
+        inversionTime: safeFloat(dataSet, 'x00180082', 0),
+        nominalIntervalMs,
         patientName: safeString(dataSet, 'x00100010', 'DICOM Patient').replace(/\^/g, ' ').trim(),
         patientId: safeString(dataSet, 'x00100020', 'DCM-LOCAL'),
         patientSex: (rawSex.startsWith('F') ? 'F' : 'M') as 'M' | 'F',
@@ -507,13 +622,12 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
         institution: safeString(dataSet, 'x00080080', 'Local DICOM Import'),
         scanner: safeString(dataSet, 'x00081090', 'MRI Scanner'),
         fieldStrength: (fieldVal >= 2.5 ? 3.0 : 1.5) as 1.5 | 3.0,
-        heartRate: safeInt(dataSet, 'x00181088', 68),
+        heartRate: validHr,
       }
 
       const tagWC = safeFloat(dataSet, 'x00281050', Number.NaN)
       const tagWW = safeFloat(dataSet, 'x00281051', Number.NaN)
 
-      // Prepare basic offset table for multi-frame encapsulated datasets
       let basicOffsetTable: number[] | undefined
       if (pixelElement.encapsulatedPixelData) {
         try {
@@ -546,7 +660,6 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
                   )
                 : dicomParser.readEncapsulatedImageFrame(dataSet, pixelElement, f, basicOffsetTable)
           } catch {
-            // Fallback single-fragment extraction
             frameBytes = dicomParser.readEncapsulatedPixelDataFromFragments(dataSet, pixelElement, f, 1)
           }
 
@@ -599,7 +712,6 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
             break
           }
         } else {
-          // Uncompressed pixel buffer (supports Single-Frame & Multi-Frame Enhanced MR!)
           const frameOffset = pixelElement.dataOffset + f * frameByteSize
           if (frameOffset >= byteArray.byteLength) break
           const len = Math.min(frameByteSize, byteArray.byteLength - frameOffset)
@@ -676,6 +788,8 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
 
   const seriesList: DicomSeries[] = []
   let idx = 0
+  let inferredHeartRate = entries.find((e) => e.heartRate >= 25)?.heartRate ?? 0
+
   for (const [uid, items] of grouped.entries()) {
     items.sort(
       (a, b) =>
@@ -704,42 +818,91 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     const sliceCount = dicomGrid.length
     const phaseCount = Math.max(1, ...dicomGrid.map((row) => row.length))
 
+    // Infer Heart Rate from cine TriggerTime span if DICOM HeartRate header was 0!
+    if (inferredHeartRate === 0 && phaseCount >= 8) {
+      const midRow = dicomGrid[Math.floor(sliceCount / 2)]
+      const maxTT = Math.max(...midRow.map((m) => m.triggerTime))
+      if (maxTT > 250 && maxTT < 2200) {
+        const estRrMs = maxTT * (midRow.length / Math.max(1, midRow.length - 1))
+        const estHr = Math.round(60000 / estRrMs)
+        if (estHr >= 30 && estHr <= 190) inferredHeartRate = estHr
+      }
+    }
+
+    // Compute exact inter-slice gap from consecutive slice locations!
+    let sliceGapMm = 2
+    if (sortedSliceKeys.length >= 2) {
+      const midIdx = Math.floor(sortedSliceKeys.length / 2)
+      const pitch = Math.abs(sortedSliceKeys[midIdx] - sortedSliceKeys[Math.max(0, midIdx - 1)])
+      if (pitch > 0 && pitch < 25) {
+        sliceGapMm = Math.max(0, Number((pitch - first.image.sliceThicknessMm).toFixed(1)))
+      }
+    }
+
+    const classifiedType = classifyCmrSeries(`${first.seriesDesc} ${first.protocol}`, {
+      sliceCount,
+      phaseCount,
+      inversionTime: first.inversionTime,
+      sequenceName: first.sequenceName,
+      imageType: first.imageType,
+    })
+
+    // Render crisp miniature MRI thumbnail from middle slice, first phase
+    const thumbImg = dicomGrid[Math.floor(sliceCount / 2)]?.[0] ?? items[0].image
+    const thumbnailDataUrl = renderSeriesThumbnail(thumbImg)
+
     seriesList.push({
       id: `dcm-${idx++}-${uid.slice(-6)}`,
-      type: classifyCmrSeries(`${first.seriesDesc} ${first.protocol}`),
+      type: classifiedType,
       title: first.seriesDesc || `Series ${idx}`,
       protocol: first.protocol,
+      seriesNumber: first.seriesNumber,
       sliceCount,
       phaseCount,
       sliceThicknessMm: first.image.sliceThicknessMm,
-      sliceGapMm: 2,
-      fovMm: Math.round(first.image.columns * first.image.pixelSpacingMm[0]),
+      sliceGapMm,
+      fovMm: Math.round(first.image.columns * first.image.pixelSpacingMm[1]),
       isRealDicom: true,
       dicomImages: items.map((x) => x.image),
       dicomGrid,
+      thumbnailDataUrl,
     })
   }
 
-  // Prioritize SAX_CINE or largest series first
+  // Clinical cvi42 ordering: SAX Cine -> LAX (4/2/3CH) -> LGE -> Maps (T1/T2/T2*) -> Flow -> Perfusion -> Anatomy -> Localizer
+  const typePriority: Record<SeriesType, number> = {
+    SAX_CINE: 1,
+    LAX_4CH: 2,
+    LAX_2CH: 3,
+    LAX_3CH: 4,
+    LGE: 5,
+    T1_MAP: 6,
+    T2_MAP: 7,
+    T2_STAR: 8,
+    FLOW_AO: 9,
+    FLOW_MPA: 10,
+    PERFUSION: 11,
+    ANATOMY: 12,
+    LOCALIZER: 13,
+  }
   seriesList.sort((a, b) => {
-    if (a.type === 'SAX_CINE' && b.type !== 'SAX_CINE') return -1
-    if (b.type === 'SAX_CINE' && a.type !== 'SAX_CINE') return 1
+    const pDiff = typePriority[a.type] - typePriority[b.type]
+    if (pDiff !== 0) return pDiff
     return (b.dicomImages?.length ?? 0) - (a.dicomImages?.length ?? 0)
   })
 
   const first = entries[0]
   const baseTemplate = SYNTHETIC_CMR_CASES[0]
-  const primarySeries = seriesList[0]
-  const saxSlicesCount = Math.min(16, Math.max(1, primarySeries.sliceCount))
-  const saxContours: SlicePhaseContours[] = Array.from({ length: saxSlicesCount }, (_, i) => {
-    const img = primarySeries.dicomGrid?.[i]?.[0] ?? primarySeries.dicomImages?.[i]
-    if (img) {
-      return autoDetectContoursFromDicom(img)
-    }
-    return baseTemplate.saxContours[Math.min(i, baseTemplate.saxContours.length - 1)]
-  })
+  const primarySax = seriesList.find((s) => s.type === 'SAX_CINE') ?? seriesList[0]
 
-  const maxPhases = Math.max(1, primarySeries.phaseCount)
+  // Run full cvi42-style Temporal Motion + Dark-Ring LV/RV Segmentation across the SAX stack!
+  const segResult = segmentRealDicomSaxStack(primarySax)
+  const maxPhases = Math.max(1, primarySax.phaseCount)
+  const realSegments = computeRealAhaSegmentsFromContours(
+    segResult.contours,
+    primarySax.fovMm,
+    baseTemplate.segments
+  )
 
   const cmrCase: CmrCase = {
     ...baseTemplate,
@@ -751,15 +914,15 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
     pathologyCategory: 'custom_dicom',
     isCustomDicom: true,
     phaseCount: maxPhases,
-    edPhase: 0,
-    esPhase: Math.min(maxPhases - 1, Math.round(maxPhases * 0.36)),
+    edPhase: segResult.edPhase,
+    esPhase: segResult.esPhase,
     patient: {
       ...baseTemplate.patient,
       id: first.patientId,
       name: first.patientName,
       age: first.patientAge,
       sex: first.patientSex,
-      heartRate: first.heartRate,
+      heartRate: inferredHeartRate || 70,
       fieldStrength: first.fieldStrength,
       studyDate: first.studyDate,
       institution: first.institution,
@@ -768,7 +931,8 @@ export async function loadDicomFilesToCase(files: File[]): Promise<DicomLoadResu
       indicationEn: `Local DICOM study (${seriesList.length} series, ${entries.length} frames) — 100% browser processed`,
     },
     series: seriesList,
-    saxContours,
+    saxContours: segResult.contours,
+    segments: realSegments,
   }
 
   return {
@@ -786,84 +950,22 @@ function formatDicomDate(d: string): string {
   return d || '2026-12-28'
 }
 
-/**
- * Lightweight client-side radial intensity gradient auto-contouring on real DICOM pixel buffers.
- */
+/** Re-export single-slice smart segmentation helper */
 export function autoDetectContoursFromDicom(img: ParsedDicomImage): SlicePhaseContours {
-  const { rows, columns, pixelData, minPixel, maxPixel } = img
-  const range = Math.max(1, maxPixel - minPixel)
-
-  const x0 = Math.floor(columns * 0.34)
-  const x1 = Math.floor(columns * 0.66)
-  const y0 = Math.floor(rows * 0.34)
-  const y1 = Math.floor(rows * 0.66)
-
-  let sumW = 0
-  let sumX = 0
-  let sumY = 0
-  const threshold = minPixel + range * 0.52
-
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const val = pixelData[y * columns + x]
-      if (val > threshold) {
-        const w = val - threshold
-        sumW += w
-        sumX += x * w
-        sumY += y * w
-      }
-    }
+  const miniSeries: DicomSeries = {
+    id: 'single',
+    type: 'SAX_CINE',
+    title: 'Single',
+    protocol: '',
+    sliceCount: 1,
+    phaseCount: 1,
+    sliceThicknessMm: img.sliceThicknessMm,
+    sliceGapMm: 0,
+    fovMm: Math.round(img.columns * img.pixelSpacingMm[1]),
+    isRealDicom: true,
+    dicomImages: [img],
+    dicomGrid: [[img]],
   }
-
-  const cx = sumW > 0 ? sumX / sumW / columns : 0.52
-  const cy = sumW > 0 ? sumY / sumW / rows : 0.52
-
-  const lvEndoEd: Point2D[] = []
-  const lvEpiEd: Point2D[] = []
-  const lvEndoEs: Point2D[] = []
-  const lvEpiEs: Point2D[] = []
-
-  const rayCount = 16
-  for (let i = 0; i < rayCount; i++) {
-    const theta = (i / rayCount) * Math.PI * 2
-    const cos = Math.cos(theta)
-    const sin = Math.sin(theta)
-
-    let bestR = 0.085
-    let bestDrop = -Infinity
-    for (let step = 4; step <= 26; step++) {
-      const rNorm = step * 0.0065
-      const px1 = Math.round((cx + cos * rNorm) * columns)
-      const py1 = Math.round((cy + sin * rNorm) * rows)
-      const px2 = Math.round((cx + cos * (rNorm + 0.012)) * columns)
-      const py2 = Math.round((cy + sin * (rNorm + 0.012)) * rows)
-      if (px1 < 1 || px2 < 1 || py1 < 1 || py2 < 1 || px1 >= columns - 1 || px2 >= columns - 1 || py1 >= rows - 1 || py2 >= rows - 1) {
-        break
-      }
-      const drop = pixelData[py1 * columns + px1] - pixelData[py2 * columns + px2]
-      if (drop > bestDrop) {
-        bestDrop = drop
-        bestR = Math.max(0.055, Math.min(0.135, rNorm))
-      }
-    }
-
-    const wallR = bestR + 0.028
-    lvEndoEd.push({ x: Number((cx + cos * bestR).toFixed(4)), y: Number((cy + sin * bestR).toFixed(4)) })
-    lvEpiEd.push({ x: Number((cx + cos * wallR).toFixed(4)), y: Number((cy + sin * wallR).toFixed(4)) })
-    lvEndoEs.push({ x: Number((cx + cos * bestR * 0.64).toFixed(4)), y: Number((cy + sin * bestR * 0.64).toFixed(4)) })
-    lvEpiEs.push({ x: Number((cx + cos * (bestR * 0.64 + 0.036)).toFixed(4)), y: Number((cy + sin * (bestR * 0.64 + 0.036)).toFixed(4)) })
-  }
-
-  return {
-    ed: {
-      lvEndo: lvEndoEd,
-      lvEpi: lvEpiEd,
-      rvEndo: makeCircleContour(cx - 0.15, cy - 0.02, 0.08, 0.115, 16, { crescent: true }),
-    },
-    es: {
-      lvEndo: lvEndoEs,
-      lvEpi: lvEpiEs,
-      rvEndo: makeCircleContour(cx - 0.14, cy - 0.02, 0.058, 0.088, 16, { crescent: true }),
-    },
-  }
+  return segmentRealDicomSaxStack(miniSeries).contours[0]
 }
+

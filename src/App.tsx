@@ -19,10 +19,13 @@ import {
 } from './engine/referenceRanges'
 import { synthesizeClinicalIntelligence } from './engine/clinicalIntelligence'
 import {
-  autoDetectContoursFromDicom,
   extractFilesFromDataTransfer,
   loadDicomFilesToCase,
 } from './engine/dicomLoader'
+import {
+  computeRealAhaSegmentsFromContours,
+  segmentRealDicomSaxStack,
+} from './engine/cardiacSegmentation'
 import { getTranslations } from './i18n/translations'
 import { TopBar } from './components/TopBar'
 import { SeriesSidebar } from './components/SeriesSidebar'
@@ -231,12 +234,96 @@ export function App() {
             },
           }
         })
-        return { ...c, saxContours: nextContours }
+        const nextSegments = c.isCustomDicom
+          ? computeRealAhaSegmentsFromContours(nextContours, activeSeries.fovMm, c.segments)
+          : c.segments
+        return { ...c, saxContours: nextContours, segments: nextSegments }
       })
     )
   }
 
-  // AI Auto-Contour button: runs real gradient detection on real DICOMs or resets/refines contours on built-in cases
+  // Toggle whether a slice is included in Simpson volumetric summation (cvi42 basal/apical exclusion)
+  const handleToggleSliceIncluded = (sIdx: number) => {
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id !== activeCase.id) return c
+        const nextContours = c.saxContours.map((sl, idx) =>
+          idx === sIdx ? { ...sl, included: sl.included === false ? true : false } : sl
+        )
+        const nextSegments = c.isCustomDicom
+          ? computeRealAhaSegmentsFromContours(nextContours, activeSeries.fovMm, c.segments)
+          : c.segments
+        return { ...c, saxContours: nextContours, segments: nextSegments }
+      })
+    )
+  }
+
+  // 1-Click LV Seed (cvi42 style!): Click center of LV -> re-segments entire SAX stack smoothly from that exact LV axis!
+  const handleSeedLvCenter = (sIdx: number, seedPt: Point2D) => {
+    setAiScanning(true)
+    setTimeout(() => {
+      setCases((prev) =>
+        prev.map((c) => {
+          if (c.id !== activeCase.id) return c
+          if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
+            const seg = segmentRealDicomSaxStack(activeSeries, seedPt, sIdx)
+            const realSegments = computeRealAhaSegmentsFromContours(
+              seg.contours,
+              activeSeries.fovMm,
+              c.segments
+            )
+            return {
+              ...c,
+              saxContours: seg.contours,
+              edPhase: seg.edPhase,
+              esPhase: seg.esPhase,
+              segments: realSegments,
+            }
+          }
+          return c
+        })
+      )
+      setAiScanning(false)
+      showToast(
+        lang === 'id'
+          ? 'Pusat LV dikunci! Kontur LV Endo, LV Epi, RV, dan Bullseye AHA telah diselaraskan di seluruh irisan.'
+          : 'LV center locked! Smooth LV Endo, LV Epi, RV contours & AHA Bullseye updated across the full stack.'
+      )
+    }, 350)
+  }
+
+  // Manual cvi42 sequence re-tagging right from the filmstrip
+  const handleReclassifySeries = (seriesId: string, newType: SeriesType) => {
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id !== activeCase.id) return c
+        const nextSeries = c.series.map((s) => (s.id === seriesId ? { ...s, type: newType } : s))
+        const target = nextSeries.find((s) => s.id === seriesId)
+        // If user just tagged a real DICOM series as SAX_CINE, auto-run full stack segmentation on it!
+        if (newType === 'SAX_CINE' && target?.isRealDicom) {
+          const seg = segmentRealDicomSaxStack(target)
+          const realSegments = computeRealAhaSegmentsFromContours(seg.contours, target.fovMm, c.segments)
+          return {
+            ...c,
+            series: nextSeries,
+            saxContours: seg.contours,
+            edPhase: seg.edPhase,
+            esPhase: seg.esPhase,
+            phaseCount: Math.max(1, target.phaseCount),
+            segments: realSegments,
+          }
+        }
+        return { ...c, series: nextSeries }
+      })
+    )
+    showToast(
+      lang === 'id'
+        ? `Sekuens ditandai ulang sebagai ${newType}.`
+        : `Sequence reclassified as ${newType}.`
+    )
+  }
+
+  // AI Auto-Contour button: runs full temporal-motion + dark-ring stack segmentation on real DICOMs!
   const handleRunAiAutoContour = () => {
     if (aiScanning) return
     setAiScanning(true)
@@ -245,10 +332,19 @@ export function App() {
         prev.map((c) => {
           if (c.id !== activeCase.id) return c
           if (c.isCustomDicom && activeSeries.isRealDicom && activeSeries.dicomImages?.length) {
-            const img = activeSeries.dicomImages[Math.min(sliceIndex, activeSeries.dicomImages.length - 1)]
-            const detected = autoDetectContoursFromDicom(img)
-            const nextContours = c.saxContours.map((sl, idx) => (idx === sliceIndex ? detected : sl))
-            return { ...c, saxContours: nextContours }
+            const seg = segmentRealDicomSaxStack(activeSeries)
+            const realSegments = computeRealAhaSegmentsFromContours(
+              seg.contours,
+              activeSeries.fovMm,
+              c.segments
+            )
+            return {
+              ...c,
+              saxContours: seg.contours,
+              edPhase: seg.edPhase,
+              esPhase: seg.esPhase,
+              segments: realSegments,
+            }
           }
           const canonical = SYNTHETIC_CMR_CASES.find((sc) => sc.id === c.id)
           if (canonical) {
@@ -259,7 +355,7 @@ export function App() {
       )
       setAiScanning(false)
       showToast(t.viewport.aiDoneToast)
-    }, 1050)
+    }, 850)
   }
 
   // Real Client-Side DICOM file / folder / ZIP loader
@@ -269,14 +365,16 @@ export function App() {
     setDicomLoading(true)
     try {
       const { cmrCase, parsedCount, skippedCount, unsupportedSyntaxes } = await loadDicomFilesToCase(files)
+      const primarySeries = cmrCase.series[0]
       setCases((prev) => [cmrCase, ...prev])
       setActiveCaseId(cmrCase.id)
-      setActiveSeriesId(cmrCase.series[0].id)
-      setSliceIndex(0)
-      setPhase(0)
+      setActiveSeriesId(primarySeries.id)
+      // Start directly on Mid-ventricular slice (cvi42 convention!)
+      setSliceIndex(Math.floor(Math.max(0, primarySeries.sliceCount - 1) / 2))
+      setPhase(cmrCase.edPhase)
       setQuadMode(false)
       setIsPlaying(cmrCase.phaseCount > 1)
-      setActiveModule('viewer')
+      setActiveModule(primarySeries.type === 'SAX_CINE' ? 'function' : 'viewer')
       const syntaxWarn =
         unsupportedSyntaxes.length > 0
           ? lang === 'id'
@@ -285,8 +383,8 @@ export function App() {
           : ''
       showToast(
         lang === 'id'
-          ? `DICOM dimuat lokal: ${parsedCount} frame (${cmrCase.series.length} seri)${skippedCount > 0 ? `, ${skippedCount} dilewati` : ''}${syntaxWarn}`
-          : `Loaded local DICOM: ${parsedCount} frames (${cmrCase.series.length} series)${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}${syntaxWarn}`
+          ? `DICOM dimuat lokal: ${parsedCount} frame (${cmrCase.series.length} seri) • ED #${cmrCase.edPhase + 1} / ES #${cmrCase.esPhase + 1}${skippedCount > 0 ? `, ${skippedCount} dilewati` : ''}${syntaxWarn}`
+          : `Loaded local DICOM: ${parsedCount} frames (${cmrCase.series.length} series) • ED #${cmrCase.edPhase + 1} / ES #${cmrCase.esPhase + 1}${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}${syntaxWarn}`
       )
     } catch (err) {
       const unsupported = (err as Error & { unsupportedSyntaxes?: string[] })?.unsupportedSyntaxes ?? []
@@ -348,7 +446,7 @@ export function App() {
           <div className="bg-[#0F151F] border border-teal-500/40 rounded-xl px-6 py-4 flex items-center gap-3 shadow-2xl">
             <div className="w-5 h-5 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
             <span className="text-xs font-medium text-slate-100">
-              {lang === 'id' ? 'Memindai & mendekode studi DICOM secara lokal...' : 'Scanning & decoding DICOM study locally...'}
+              {lang === 'id' ? 'Memindai & menyelaraskan studi CMR secara lokal...' : 'Scanning & segmenting CMR study locally...'}
             </span>
           </div>
         </div>
@@ -376,17 +474,18 @@ export function App() {
         />
       ) : (
         <main className="flex-1 flex min-h-0 overflow-hidden">
-          {/* Left Compact Series & Biometrics Rail */}
+          {/* Left Compact Series Filmstrip & Biometrics Rail */}
           <SeriesSidebar
             cmrCase={activeCase}
             activeSeriesId={activeSeries.id}
             onSelectSeries={(ser) => {
               setActiveSeriesId(ser.id)
-              setSliceIndex((prev) => Math.min(prev, Math.max(0, ser.sliceCount - 1)))
-              if (ser.type === 'FLOW_AO' || ser.type === 'FLOW_MPA') {
+              setSliceIndex(Math.floor(Math.max(0, ser.sliceCount - 1) / 2))
+              if (ser.type === 'FLOW_AO' || ser.type === 'FLOW_MPA' || ser.type === 'LOCALIZER') {
                 setQuadMode(false)
               }
             }}
+            onReclassifySeries={handleReclassifySeries}
             onUpdatePatient={handleUpdatePatient}
             onDropDicomFiles={handleUploadDicomFiles}
             lang={lang}
@@ -412,6 +511,8 @@ export function App() {
               lang={lang}
               aiScanning={aiScanning}
               onRunAiAutoContour={handleRunAiAutoContour}
+              onSeedLvCenter={handleSeedLvCenter}
+              onToggleSliceIncluded={handleToggleSliceIncluded}
               onUpdateContourPoint={handleUpdateContourPoint}
             />
           </section>

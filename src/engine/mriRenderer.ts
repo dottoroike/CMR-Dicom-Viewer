@@ -69,7 +69,34 @@ export function interpolatePhaseContours(
   }
 }
 
-/** Draw a smooth closed Catmull-Rom spline contour on Canvas */
+export interface DisplayRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** Compute the exact rendered pixel rectangle of a DICOM image (or full square for synthetic cases) */
+export function computeImageDisplayRect(
+  img: ParsedDicomImage | undefined,
+  canvasW: number,
+  canvasH: number
+): DisplayRect {
+  if (!img) return { x: 0, y: 0, w: canvasW, h: canvasH }
+  const physW = img.columns * (img.pixelSpacingMm[1] || 1)
+  const physH = img.rows * (img.pixelSpacingMm[0] || 1)
+  const scale = Math.min(canvasW / Math.max(1, physW), canvasH / Math.max(1, physH))
+  const w = physW * scale
+  const h = physH * scale
+  return {
+    x: (canvasW - w) / 2,
+    y: (canvasH - h) / 2,
+    w,
+    h,
+  }
+}
+
+/** Draw a smooth closed quadratic spline contour on Canvas mapped to an exact DisplayRect */
 export function strokeClosedContour(
   ctx: CanvasRenderingContext2D,
   pts: Point2D[],
@@ -77,14 +104,20 @@ export function strokeClosedContour(
   height: number,
   color: string,
   lineWidth = 2,
-  fillAlpha = 0
+  fillAlpha = 0,
+  rect?: DisplayRect
 ) {
   if (pts.length < 3) return
+  const rx = rect?.x ?? 0
+  const ry = rect?.y ?? 0
+  const rw = rect?.w ?? width
+  const rh = rect?.h ?? height
+
   ctx.save()
   ctx.beginPath()
   const n = pts.length
-  const px = (i: number) => pts[(i + n) % n].x * width
-  const py = (i: number) => pts[(i + n) % n].y * height
+  const px = (i: number) => rx + pts[(i + n) % n].x * rw
+  const py = (i: number) => ry + pts[(i + n) % n].y * rh
 
   ctx.moveTo((px(n - 1) + px(0)) / 2, (py(n - 1) + py(0)) / 2)
   for (let i = 0; i < n; i++) {
@@ -157,15 +190,8 @@ export function renderDicomImageToCanvas(
   ctx.fillRect(0, 0, canvasW, canvasH)
   ctx.imageSmoothingEnabled = true
 
-  // Preserve physical pixel aspect ratio centered inside canvas
-  const physW = img.columns * (img.pixelSpacingMm[1] || 1)
-  const physH = img.rows * (img.pixelSpacingMm[0] || 1)
-  const scale = Math.min(canvasW / Math.max(1, physW), canvasH / Math.max(1, physH))
-  const drawW = physW * scale
-  const drawH = physH * scale
-  const dx = (canvasW - drawW) / 2
-  const dy = (canvasH - drawH) / 2
-  ctx.drawImage(off, dx, dy, drawW, drawH)
+  const rect = computeImageDisplayRect(img, canvasW, canvasH)
+  ctx.drawImage(off, rect.x, rect.y, rect.w, rect.h)
 }
 
 /**

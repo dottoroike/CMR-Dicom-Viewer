@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  CheckSquare,
   Circle,
+  Compass,
   Contrast,
+  Crosshair,
   Eye,
   EyeOff,
+  Focus,
   Grid2x2,
   Move,
   Palette,
@@ -23,11 +27,13 @@ import type {
   DicomSeries,
   Language,
   LgeAlgorithm,
+  ParsedDicomImage,
   Point2D,
   ViewportTool,
 } from '../types/cmr'
 import { getTranslations } from '../i18n/translations'
 import {
+  computeImageDisplayRect,
   interpolatePhaseContours,
   renderCmrFrame,
   strokeClosedContour,
@@ -51,6 +57,8 @@ interface CmrViewportProps {
   lang: Language
   aiScanning: boolean
   onRunAiAutoContour: () => void
+  onSeedLvCenter: (sliceIndex: number, seedPt: Point2D) => void
+  onToggleSliceIncluded: (sliceIndex: number) => void
   onUpdateContourPoint: (
     sliceIndex: number,
     phaseTarget: 'ed' | 'es',
@@ -85,6 +93,8 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   lang,
   aiScanning,
   onRunAiAutoContour,
+  onSeedLvCenter,
+  onToggleSliceIncluded,
   onUpdateContourPoint,
 }) => {
   const t = getTranslations(lang)
@@ -97,8 +107,10 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   const [windowCenter, setWindowCenter] = useState(0.0)
   const [zoom, setZoom] = useState(1.0)
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 })
+  const [cardiacFocused, setCardiacFocused] = useState(false)
   const [showContours, setShowContours] = useState(true)
   const [showColorOverlay, setShowColorOverlay] = useState(true)
+  const [showAhaSpokes, setShowAhaSpokes] = useState(false)
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([])
   const [draftAnnot, setDraftAnnot] = useState<{ p1: Point2D; p2: Point2D } | null>(null)
   const [dragState, setDragState] = useState<{
@@ -120,18 +132,56 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     activeSeries.type === 'T2_STAR' ||
     activeSeries.type === 'PERFUSION'
 
-  // Determine whether editing modifies ED or ES contour based on proximity to ES phase
   const editingTargetPhase: 'ed' | 'es' =
     Math.abs(phase - cmrCase.esPhase) <= 4 ? 'es' : 'ed'
 
   const clampedSlice = Math.max(0, Math.min(cmrCase.saxContours.length - 1, sliceIndex))
+  const currentSliceObj = cmrCase.saxContours[clampedSlice]
+  const isSliceIncluded = currentSliceObj?.included !== false
+
   const currentContours = interpolatePhaseContours(
-    cmrCase.saxContours[clampedSlice].ed,
-    cmrCase.saxContours[clampedSlice].es,
+    currentSliceObj.ed,
+    currentSliceObj.es,
     activeSeries.type === 'SAX_CINE' || activeSeries.type === 'PERFUSION' ? phase : 0,
     cmrCase.esPhase,
-    cmrCase.phaseCount
+    Math.max(1, cmrCase.phaseCount)
   )
+
+  // Retrieve active real DICOM image (if any) so DisplayRect matches rendered pixels 1:1
+  const activeDicomImg: ParsedDicomImage | undefined = (() => {
+    if (!activeSeries.isRealDicom || !activeSeries.dicomImages?.length) return undefined
+    if (activeSeries.dicomGrid && activeSeries.dicomGrid.length > 0) {
+      const row = activeSeries.dicomGrid[Math.min(activeSeries.dicomGrid.length - 1, Math.max(0, sliceIndex))]
+      return row[phase % row.length]
+    }
+    const idx = Math.min(activeSeries.dicomImages.length - 1, Math.max(0, sliceIndex))
+    return activeSeries.dicomImages[idx]
+  })()
+
+  // Toggle cvi42-style Cardiac Focus Auto-Zoom centered cleanly on the detected LV!
+  const handleToggleCardiacFocus = () => {
+    if (cardiacFocused) {
+      setZoom(1.0)
+      setPan({ x: 0, y: 0 })
+      setCardiacFocused(false)
+      return
+    }
+    const canvas = canvasRef.current
+    const size = canvas ? Math.min(canvas.getBoundingClientRect().width, canvas.getBoundingClientRect().height) : 560
+    const rect = computeImageDisplayRect(activeDicomImg, size, size)
+    const lvPts = currentContours.lvEndo
+    const cxNorm = lvPts.reduce((a, p) => a + p.x, 0) / Math.max(1, lvPts.length)
+    const cyNorm = lvPts.reduce((a, p) => a + p.y, 0) / Math.max(1, lvPts.length)
+    const lvCanvasX = rect.x + cxNorm * rect.w
+    const lvCanvasY = rect.y + cyNorm * rect.h
+    const targetZoom = 1.85
+    setZoom(targetZoom)
+    setPan({
+      x: (size / 2 - lvCanvasX) * targetZoom,
+      y: (size / 2 - lvCanvasY) * targetZoom,
+    })
+    setCardiacFocused(true)
+  }
 
   // Render Single 1x1 Viewport
   useEffect(() => {
@@ -142,8 +192,8 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     if (!ctx) return
 
     const dpr = window.devicePixelRatio || 1
-    const rect = canvas.getBoundingClientRect()
-    const size = Math.max(240, Math.floor(Math.min(rect.width, rect.height)))
+    const rectDom = canvas.getBoundingClientRect()
+    const size = Math.max(240, Math.floor(Math.min(rectDom.width, rectDom.height)))
     if (canvas.width !== size * dpr || canvas.height !== size * dpr) {
       canvas.width = size * dpr
       canvas.height = size * dpr
@@ -159,7 +209,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     renderCmrFrame(ctx, size, size, {
       cmrCase,
       series: activeSeries,
-      sliceIndex: clampedSlice,
+      sliceIndex: Math.min(Math.max(0, activeSeries.sliceCount - 1), sliceIndex),
       phase,
       windowWidth,
       windowCenter,
@@ -170,13 +220,73 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
       flowOffsetCmS,
     })
 
-    // Draw interactive contours on SAX family
-    if (showContours && isSaxSeries) {
-      strokeClosedContour(ctx, currentContours.rvEndo, size, size, '#f59e0b', 1.8)
-      strokeClosedContour(ctx, currentContours.lvEpi, size, size, '#10b981', 2.0)
-      strokeClosedContour(ctx, currentContours.lvEndo, size, size, '#ef4444', 2.0)
+    const imgRect = computeImageDisplayRect(activeDicomImg, size, size)
 
-      // Draw draggable control nodes for the active contour tool
+    // Draw sleek cvi42-style contours on SAX family aligned 1:1 with imgRect!
+    if (showContours && isSaxSeries) {
+      const alphaMul = isSliceIncluded ? 1 : 0.35
+
+      // Subtle translucent myocardial ring highlight (between LV Epi and LV Endo) ala cvi42
+      if (isSliceIncluded && currentContours.lvEpi.length >= 3 && currentContours.lvEndo.length >= 3) {
+        ctx.save()
+        ctx.beginPath()
+        currentContours.lvEpi.forEach((p, i) => {
+          const x = imgRect.x + p.x * imgRect.w
+          const y = imgRect.y + p.y * imgRect.h
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        ctx.closePath()
+        currentContours.lvEndo.forEach((p, i) => {
+          const x = imgRect.x + p.x * imgRect.w
+          const y = imgRect.y + p.y * imgRect.h
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        ctx.closePath()
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.11)'
+        ctx.fill('evenodd')
+        ctx.restore()
+      }
+
+      ctx.save()
+      ctx.globalAlpha = alphaMul
+      strokeClosedContour(ctx, currentContours.rvEndo, size, size, '#f59e0b', 1.6 / Math.sqrt(zoom), 0.05, imgRect)
+      strokeClosedContour(ctx, currentContours.lvEpi, size, size, '#10b981', 1.9 / Math.sqrt(zoom), 0, imgRect)
+      strokeClosedContour(ctx, currentContours.lvEndo, size, size, '#ef4444', 1.9 / Math.sqrt(zoom), 0, imgRect)
+      ctx.restore()
+
+      // Optional cvi42 AHA 6-Sector Reference Spokes overlay
+      if (showAhaSpokes && isSliceIncluded) {
+        const cx = imgRect.x + (currentContours.lvEndo.reduce((a, p) => a + p.x, 0) / currentContours.lvEndo.length) * imgRect.w
+        const cy = imgRect.y + (currentContours.lvEndo.reduce((a, p) => a + p.y, 0) / currentContours.lvEndo.length) * imgRect.h
+        const maxR = Math.max(
+          ...currentContours.lvEpi.map((p) =>
+            Math.hypot(imgRect.x + p.x * imgRect.w - cx, imgRect.y + p.y * imgRect.h - cy)
+          )
+        ) * 1.12
+
+        ctx.save()
+        ctx.strokeStyle = 'rgba(20, 184, 166, 0.55)'
+        ctx.lineWidth = 1 / Math.sqrt(zoom)
+        ctx.setLineDash([3, 3])
+        for (let s = 0; s < 6; s++) {
+          const ang = ((s * 60 - 30 - 90) * Math.PI) / 180
+          ctx.beginPath()
+          ctx.moveTo(cx, cy)
+          ctx.lineTo(cx + Math.cos(ang) * maxR, cy + Math.sin(ang) * maxR)
+          ctx.stroke()
+        }
+        ctx.setLineDash([])
+        // LV Centroid crosshair
+        ctx.fillStyle = '#14b8a6'
+        ctx.beginPath()
+        ctx.arc(cx, cy, 2.6 / Math.sqrt(zoom), 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
+
+      // Show draggable control handles ONLY when paused or actively dragging (clean cvi42 cine playback!)
       const activeKey =
         tool === 'contour_lv_endo'
           ? 'lvEndo'
@@ -186,44 +296,51 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               ? 'rvEndo'
               : null
 
-      if (activeKey) {
+      if (activeKey && (!isPlaying || dragState.mode === 'contour')) {
         const pts = currentContours[activeKey]
         const handleColor =
           activeKey === 'lvEndo' ? '#ef4444' : activeKey === 'lvEpi' ? '#10b981' : '#f59e0b'
+        const rBase = 3.1 / Math.sqrt(zoom)
         pts.forEach((pt, idx) => {
           const isActiveNode = dragState.mode === 'contour' && dragState.pointIdx === idx
           ctx.beginPath()
-          ctx.arc(pt.x * size, pt.y * size, isActiveNode ? 5.5 : 3.5, 0, Math.PI * 2)
+          ctx.arc(
+            imgRect.x + pt.x * imgRect.w,
+            imgRect.y + pt.y * imgRect.h,
+            isActiveNode ? rBase * 1.65 : rBase,
+            0,
+            Math.PI * 2
+          )
           ctx.fillStyle = isActiveNode ? '#ffffff' : handleColor
           ctx.fill()
           ctx.strokeStyle = '#090b0e'
-          ctx.lineWidth = 1.2
+          ctx.lineWidth = 1.1 / Math.sqrt(zoom)
           ctx.stroke()
         })
       }
     }
 
-    // Draw saved + draft annotations (Ruler mm / Circular ROI)
+    // Draw saved + draft annotations (Ruler mm / Circular ROI) aligned to imgRect
     const relevantAnnots = annotations.filter(
       (a) => a.seriesId === activeSeries.id && a.sliceIndex === clampedSlice
     )
     const drawAnnot = (type: 'ruler' | 'roi', p1: Point2D, p2: Point2D, label: string) => {
-      const x1 = p1.x * size
-      const y1 = p1.y * size
-      const x2 = p2.x * size
-      const y2 = p2.y * size
+      const x1 = imgRect.x + p1.x * imgRect.w
+      const y1 = imgRect.y + p1.y * imgRect.h
+      const x2 = imgRect.x + p2.x * imgRect.w
+      const y2 = imgRect.y + p2.y * imgRect.h
       ctx.save()
       ctx.strokeStyle = '#38bdf8'
       ctx.fillStyle = '#38bdf8'
-      ctx.lineWidth = 1.8
+      ctx.lineWidth = 1.6 / Math.sqrt(zoom)
       if (type === 'ruler') {
         ctx.beginPath()
         ctx.moveTo(x1, y1)
         ctx.lineTo(x2, y2)
         ctx.stroke()
         ctx.beginPath()
-        ctx.arc(x1, y1, 3, 0, Math.PI * 2)
-        ctx.arc(x2, y2, 3, 0, Math.PI * 2)
+        ctx.arc(x1, y1, 2.8 / Math.sqrt(zoom), 0, Math.PI * 2)
+        ctx.arc(x2, y2, 2.8 / Math.sqrt(zoom), 0, Math.PI * 2)
         ctx.fill()
       } else {
         const r = Math.hypot(x2 - x1, y2 - y1)
@@ -233,9 +350,9 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         ctx.fill()
         ctx.stroke()
       }
-      ctx.font = '600 11px JetBrains Mono, monospace'
+      ctx.font = `600 ${Math.max(8, Math.round(11 / Math.sqrt(zoom)))}px JetBrains Mono, monospace`
       const tw = ctx.measureText(label).width + 10
-      ctx.fillStyle = 'rgba(9, 11, 14, 0.85)'
+      ctx.fillStyle = 'rgba(9, 11, 14, 0.88)'
       ctx.fillRect(x2 + 6, y2 - 14, tw, 18)
       ctx.fillStyle = '#7dd3fc'
       ctx.fillText(label, x2 + 11, y2 - 1)
@@ -253,14 +370,19 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     quadMode,
     cmrCase,
     activeSeries,
+    activeDicomImg,
+    sliceIndex,
     clampedSlice,
+    isSliceIncluded,
     phase,
+    isPlaying,
     windowWidth,
     windowCenter,
     zoom,
     pan,
     showContours,
     showColorOverlay,
+    showAhaSpokes,
     colorLut,
     lgeAlgo,
     antiAliasingEnabled,
@@ -306,9 +428,11 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         flowOffsetCmS,
       })
       if (st === 'SAX_CINE' && showContours) {
-        strokeClosedContour(ctx, currentContours.rvEndo, w, h, '#f59e0b', 1.4)
-        strokeClosedContour(ctx, currentContours.lvEpi, w, h, '#10b981', 1.6)
-        strokeClosedContour(ctx, currentContours.lvEndo, w, h, '#ef4444', 1.6)
+        const serImg = ser.dicomGrid?.[Math.min((ser.dicomGrid.length || 1) - 1, clampedSlice)]?.[phase % Math.max(1, ser.phaseCount)]
+        const qRect = computeImageDisplayRect(serImg, w, h)
+        strokeClosedContour(ctx, currentContours.rvEndo, w, h, '#f59e0b', 1.4, 0, qRect)
+        strokeClosedContour(ctx, currentContours.lvEpi, w, h, '#10b981', 1.6, 0, qRect)
+        strokeClosedContour(ctx, currentContours.lvEndo, w, h, '#ef4444', 1.6, 0, qRect)
       }
     })
   }, [
@@ -328,24 +452,31 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     currentContours,
   ])
 
-  const getNormalizedPoint = (e: React.MouseEvent<HTMLCanvasElement>): Point2D => {
+  const getNormalizedImagePoint = (e: React.MouseEvent<HTMLCanvasElement>): Point2D => {
     const canvas = canvasRef.current!
-    const rect = canvas.getBoundingClientRect()
-    const size = Math.min(rect.width, rect.height)
-    const localX = e.clientX - rect.left
-    const localY = e.clientY - rect.top
-    // Invert pan & zoom transform
-    const imgX = (localX - size / 2 - pan.x) / zoom + size / 2
-    const imgY = (localY - size / 2 - pan.y) / zoom + size / 2
+    const rectDom = canvas.getBoundingClientRect()
+    const size = Math.min(rectDom.width, rectDom.height)
+    const localX = e.clientX - rectDom.left
+    const localY = e.clientY - rectDom.top
+    const canvasX = (localX - size / 2 - pan.x) / zoom + size / 2
+    const canvasY = (localY - size / 2 - pan.y) / zoom + size / 2
+    const imgRect = computeImageDisplayRect(activeDicomImg, size, size)
     return {
-      x: Math.max(0.02, Math.min(0.98, imgX / size)),
-      y: Math.max(0.02, Math.min(0.98, imgY / size)),
+      x: Math.max(0.02, Math.min(0.98, (canvasX - imgRect.x) / Math.max(1, imgRect.w))),
+      y: Math.max(0.02, Math.min(0.98, (canvasY - imgRect.y) / Math.max(1, imgRect.h))),
     }
   }
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (quadMode) return
-    const pt = getNormalizedPoint(e)
+    const pt = getNormalizedImagePoint(e)
+
+    // 1-Click LV Seed tool (cvi42 style!): Click center of LV -> auto-segments entire SAX stack!
+    if (tool === 'seed_lv' && isSaxSeries) {
+      onSeedLvCenter(clampedSlice, pt)
+      setTool('contour_lv_endo')
+      return
+    }
 
     if (tool === 'contour_lv_endo' || tool === 'contour_lv_epi' || tool === 'contour_rv_endo') {
       if (!isSaxSeries) return
@@ -353,7 +484,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         tool === 'contour_lv_endo' ? 'lvEndo' : tool === 'contour_lv_epi' ? 'lvEpi' : 'rvEndo'
       const pts = currentContours[contourKey]
       let closestIdx = -1
-      let closestDist = 0.055
+      let closestDist = 0.055 / Math.sqrt(zoom)
       pts.forEach((p, idx) => {
         const d = Math.hypot(p.x - pt.x, p.y - pt.y)
         if (d < closestDist) {
@@ -416,13 +547,13 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     if (!dragState.mode) return
 
     if (dragState.mode === 'contour' && dragState.contourKey && dragState.pointIdx !== undefined) {
-      const pt = getNormalizedPoint(e)
+      const pt = getNormalizedImagePoint(e)
       onUpdateContourPoint(clampedSlice, editingTargetPhase, dragState.contourKey, dragState.pointIdx, pt)
       return
     }
 
     if (dragState.mode === 'annot' && draftAnnot) {
-      const pt = getNormalizedPoint(e)
+      const pt = getNormalizedImagePoint(e)
       setDraftAnnot({ ...draftAnnot, p2: pt })
       return
     }
@@ -469,7 +600,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || tool === 'pan_zoom') {
       e.preventDefault()
-      setZoom((z) => Math.max(0.75, Math.min(3.0, z - e.deltaY * 0.0015)))
+      setZoom((z) => Math.max(0.75, Math.min(3.5, z - e.deltaY * 0.0015)))
     } else if (activeSeries.sliceCount > 1) {
       const dir = e.deltaY > 0 ? 1 : -1
       onSliceChange(Math.max(0, Math.min(activeSeries.sliceCount - 1, sliceIndex + dir)))
@@ -481,22 +612,34 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
     setWindowCenter(0.0)
     setZoom(1.0)
     setPan({ x: 0, y: 0 })
+    setCardiacFocused(false)
   }
 
   const rrMs = Math.round((60 / Math.max(40, cmrCase.patient.heartRate)) * 1000)
-  const triggerTimeMs = Math.round((phase / Math.max(1, cmrCase.phaseCount)) * rrMs)
+  const triggerTimeMs = activeDicomImg?.triggerTime
+    ? Math.round(activeDicomImg.triggerTime)
+    : Math.round((phase / Math.max(1, cmrCase.phaseCount)) * rrMs)
+
+  const totalSlices = Math.max(1, activeSeries.sliceCount)
+  const sliceFrac = clampedSlice / Math.max(1, totalSlices - 1)
   const sliceRegionLabel =
-    clampedSlice <= 2 ? t.viewport.basal : clampedSlice <= 6 ? t.viewport.mid : t.viewport.apical
+    sliceFrac < 0.32 ? t.viewport.basal : sliceFrac < 0.68 ? t.viewport.mid : t.viewport.apical
+
+  const dispW = activeDicomImg ? Math.round(activeDicomImg.windowWidth * windowWidth) : Math.round(windowWidth * 400)
+  const dispL = activeDicomImg
+    ? Math.round(activeDicomImg.windowCenter + windowCenter * activeDicomImg.windowWidth)
+    : Math.round(200 + windowCenter * 300)
 
   return (
-    <div ref={containerRef} className="flex flex-col h-full bg-[#06080B] relative select-none overflow-hidden">
-      {/* Slim Floating Workstation Toolbar */}
+    <div ref={containerRef} className="flex flex-col h-full bg-[#05070A] relative select-none overflow-hidden">
+      {/* Slim Floating Workstation Toolbar (cvi42 style) */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#0D1117]/95 border-b border-slate-800/80 flex-wrap">
         <div className="flex items-center gap-1 flex-wrap">
           {(
             [
               { id: 'wl', icon: Contrast, label: t.viewport.tools.wl },
               { id: 'pan_zoom', icon: Move, label: t.viewport.tools.pan_zoom },
+              { id: 'seed_lv', icon: Crosshair, label: lang === 'id' ? 'Klik Pusat LV' : 'Seed LV' },
               { id: 'contour_lv_endo', icon: PenTool, label: t.viewport.tools.contour_lv_endo, dot: '#ef4444' },
               { id: 'contour_lv_epi', icon: PenTool, label: t.viewport.tools.contour_lv_epi, dot: '#10b981' },
               { id: 'contour_rv_endo', icon: PenTool, label: t.viewport.tools.contour_rv_endo, dot: '#f59e0b' },
@@ -512,9 +655,11 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                 id={`tool-${item.id}`}
                 onClick={() => setTool(item.id)}
                 title={item.label}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                className={`flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                   active
-                    ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
+                    ? item.id === 'seed_lv'
+                      ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/60'
+                      : 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
                 }`}
               >
@@ -525,7 +670,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                   />
                 )}
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">{item.label}</span>
+                <span className="hidden 2xl:inline">{item.label}</span>
               </button>
             )
           })}
@@ -543,28 +688,54 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             <span>{aiScanning ? t.topbar.analyzing : t.topbar.aiAutoContour}</span>
           </button>
 
+          {/* cvi42 Cardiac Focus Auto-Zoom */}
+          {isSaxSeries && !quadMode && (
+            <button
+              id="btn-cardiac-focus"
+              onClick={handleToggleCardiacFocus}
+              title={lang === 'id' ? 'Zoom Fokus Jantung (cvi42 Auto-Crop)' : 'Cardiac Focus Auto-Zoom'}
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                cardiacFocused
+                  ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
+                  : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Focus className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">{lang === 'id' ? 'Fokus LV' : 'LV Zoom'}</span>
+            </button>
+          )}
+
+          {/* AHA 6-Sector Spokes Toggle */}
+          {isSaxSeries && !quadMode && (
+            <button
+              id="btn-toggle-spokes"
+              onClick={() => setShowAhaSpokes((v) => !v)}
+              title={lang === 'id' ? 'Tampilkan 6 Sektor AHA di Irisan' : 'Show 6 AHA Sector Spokes'}
+              className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+                showAhaSpokes ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
             id="btn-toggle-contours"
             onClick={() => setShowContours((v) => !v)}
             title={t.viewport.showContours}
-            className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
-              showContours
-                ? 'bg-slate-800 text-slate-100'
-                : 'text-slate-500 hover:text-slate-300'
+            className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+              showContours ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-300'
             }`}
           >
             {showContours ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span className="hidden 2xl:inline">{t.viewport.showContours}</span>
           </button>
 
           <button
             id="btn-toggle-colormap"
             onClick={() => setShowColorOverlay((v) => !v)}
             title={t.viewport.showOverlay}
-            className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
-              showColorOverlay
-                ? 'bg-slate-800 text-slate-100'
-                : 'text-slate-500 hover:text-slate-300'
+            className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+              showColorOverlay ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-300'
             }`}
           >
             <Palette className="w-3.5 h-3.5" />
@@ -621,7 +792,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               className={`w-full h-full rounded-lg border border-slate-800/80 shadow-2xl ${
                 tool === 'pan_zoom'
                   ? 'cursor-grab active:cursor-grabbing'
-                  : tool.startsWith('contour_')
+                  : tool === 'seed_lv' || tool.startsWith('contour_')
                     ? 'cursor-crosshair'
                     : 'cursor-default'
               }`}
@@ -632,17 +803,17 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               <div className="pointer-events-none absolute inset-x-4 h-0.5 bg-teal-400 shadow-[0_0_18px_3px_rgba(20,184,166,0.9)] animate-scan-sweep z-20" />
             )}
 
-            {/* Authentic Radiology DICOM Corner HUD Overlays */}
-            <div className="pointer-events-none absolute top-3 left-3 text-[11px] font-mono-num leading-tight text-slate-300/90 drop-shadow">
-              <div className="font-semibold text-slate-100">{cmrCase.patient.name}</div>
+            {/* High-Contrast Dark Frosted DICOM Corner HUD Pills (legible even over pure white fat!) */}
+            <div className="pointer-events-none absolute top-2.5 left-2.5 text-[10.5px] font-mono-num leading-tight text-slate-200 bg-slate-950/75 backdrop-blur-xs px-2 py-1.5 rounded-md border border-slate-800/70">
+              <div className="font-semibold text-white">{cmrCase.patient.name}</div>
               <div className="text-slate-400">
                 {cmrCase.patient.id} • {cmrCase.patient.age}Y/{cmrCase.patient.sex}
               </div>
-              <div className="text-teal-400 mt-0.5">{activeSeries.title}</div>
+              <div className="text-teal-400 mt-0.5 font-medium">{activeSeries.title}</div>
             </div>
 
-            <div className="pointer-events-none absolute top-3 right-3 text-right text-[11px] font-mono-num leading-tight text-slate-300/90 drop-shadow">
-              <div>{cmrCase.patient.scanner}</div>
+            <div className="pointer-events-none absolute top-2.5 right-2.5 text-right text-[10.5px] font-mono-num leading-tight text-slate-200 bg-slate-950/75 backdrop-blur-xs px-2 py-1.5 rounded-md border border-slate-800/70">
+              <div className="font-medium text-slate-100">{cmrCase.patient.scanner}</div>
               <div className="text-slate-400">
                 {cmrCase.patient.fieldStrength.toFixed(1)}T • {cmrCase.patient.studyDate}
               </div>
@@ -651,13 +822,16 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               </div>
             </div>
 
-            <div className="pointer-events-none absolute bottom-3 left-3 text-[11px] font-mono-num leading-tight text-slate-300/90 drop-shadow">
+            <div className="pointer-events-none absolute bottom-2.5 left-2.5 text-[10.5px] font-mono-num leading-tight text-slate-200 bg-slate-950/75 backdrop-blur-xs px-2 py-1.5 rounded-md border border-slate-800/70">
               <div>
-                {t.viewport.slice}: {clampedSlice + 1}/{Math.max(1, activeSeries.sliceCount)}{' '}
-                {isSaxSeries && activeSeries.sliceCount > 1 ? `(${sliceRegionLabel})` : ''}
+                {t.viewport.slice}: {clampedSlice + 1}/{totalSlices}{' '}
+                {isSaxSeries && totalSlices > 1 ? `(${sliceRegionLabel})` : ''}
+                {isSaxSeries && !isSliceIncluded && (
+                  <span className="ml-1 text-rose-400 font-semibold">[EXCL]</span>
+                )}
               </div>
               <div>
-                {t.viewport.phase}: {phase + 1}/{cmrCase.phaseCount} • TT {triggerTimeMs} ms{' '}
+                {t.viewport.phase}: {phase + 1}/{Math.max(1, cmrCase.phaseCount)} • TT {triggerTimeMs} ms{' '}
                 {phase === cmrCase.edPhase ? (
                   <span className="text-emerald-400 font-semibold">[ED]</span>
                 ) : phase === cmrCase.esPhase ? (
@@ -666,15 +840,15 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               </div>
             </div>
 
-            <div className="pointer-events-none absolute bottom-3 right-3 text-right text-[11px] font-mono-num leading-tight text-slate-400 drop-shadow">
+            <div className="pointer-events-none absolute bottom-2.5 right-2.5 text-right text-[10.5px] font-mono-num leading-tight text-slate-300 bg-slate-950/75 backdrop-blur-xs px-2 py-1.5 rounded-md border border-slate-800/70">
               <div>
-                W:{Math.round(windowWidth * 400)} L:{Math.round(200 + windowCenter * 300)}
+                W:{dispW} L:{dispL}
               </div>
               <div>Zoom: {Math.round(zoom * 100)}% • HR: {cmrCase.patient.heartRate} bpm</div>
             </div>
 
             {/* W/L quick presets pill in top-center */}
-            <div className="absolute top-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1 bg-[#090B0E]/80 backdrop-blur px-1.5 py-0.5 rounded-md border border-slate-800/80">
+            <div className="absolute top-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1 bg-slate-950/85 backdrop-blur px-1.5 py-0.5 rounded-md border border-slate-800/90">
               {WL_PRESETS.map((p) => (
                 <button
                   key={p.id}
@@ -682,7 +856,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                     setWindowWidth(p.ww)
                     setWindowCenter(p.wc)
                   }}
-                  className="px-1.5 py-0.5 text-[10px] font-medium text-slate-400 hover:text-teal-300 rounded cursor-pointer"
+                  className="px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:text-teal-300 rounded cursor-pointer"
                 >
                   {p.label}
                 </button>
@@ -708,7 +882,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                   }}
                   className="w-full h-full block"
                 />
-                <div className="pointer-events-none absolute top-2 left-2.5 text-[10px] font-mono-num text-teal-300 bg-slate-950/75 px-1.5 py-0.5 rounded">
+                <div className="pointer-events-none absolute top-2 left-2.5 text-[10px] font-mono-num text-teal-300 bg-slate-950/80 px-1.5 py-0.5 rounded">
                   {q.title} • {q.badge}
                 </div>
               </div>
@@ -717,13 +891,72 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
         )}
       </div>
 
-      {/* Interactive Contour Hint Strip */}
-      {isSaxSeries && !quadMode && tool.startsWith('contour_') && (
-        <div className="px-3 py-1 bg-teal-950/35 border-t border-teal-500/20 flex items-center justify-between text-[11px] text-teal-200/90">
-          <span>{t.viewport.dragContourTip}</span>
-          <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 uppercase">
-            Target: {editingTargetPhase.toUpperCase()}
+      {/* Mode Hint Banner (Seed LV or Edit Contour) */}
+      {isSaxSeries && !quadMode && tool === 'seed_lv' && (
+        <div className="px-3 py-1 bg-emerald-950/50 border-t border-emerald-500/35 flex items-center justify-between text-[11px] text-emerald-200">
+          <span>
+            {lang === 'id'
+              ? 'Klik TEPAT DI TENGAH kavitas Ventrikel Kiri (LV) — AI akan menyelaraskan kontur LV & RV di seluruh irisan secara instan.'
+              : 'Click directly inside the center of the Left Ventricle cavity — AI will snap smooth LV & RV contours across the stack.'}
           </span>
+        </div>
+      )}
+
+      {/* cvi42-style Interactive SAX Slice Matrix Strip (Include/Exclude Basal & Apical slices) */}
+      {isSaxSeries && cmrCase.saxContours.length > 1 && !quadMode && (
+        <div className="px-3 py-1.5 bg-[#0A0E14] border-t border-slate-800/80 flex items-center justify-between gap-2 overflow-x-auto">
+          <div className="flex items-center gap-1">
+            <span className="text-[10px] font-mono-num text-slate-500 mr-1 uppercase shrink-0">
+              {lang === 'id' ? 'Matriks Irisan:' : 'Slice Matrix:'}
+            </span>
+            {cmrCase.saxContours.map((sl, i) => {
+              const active = i === clampedSlice
+              const inc = sl.included !== false
+              return (
+                <button
+                  key={i}
+                  onClick={() => onSliceChange(i)}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    onToggleSliceIncluded(i)
+                  }}
+                  title={
+                    lang === 'id'
+                      ? `Irisan ${i + 1} (${inc ? 'Masuk Simpson' : 'Dikecualikan'}) — Klik kanan untuk toggle`
+                      : `Slice ${i + 1} (${inc ? 'Included' : 'Excluded'}) — Right-click to toggle`
+                  }
+                  className={`relative min-w-[26px] h-6 px-1.5 rounded text-[10px] font-mono-num font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-teal-500/25 text-teal-200 ring-1 ring-teal-400/70'
+                      : inc
+                        ? 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                        : 'bg-slate-900/60 text-slate-600 line-through hover:text-slate-400'
+                  }`}
+                >
+                  <span>{i + 1}</span>
+                  {inc && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/90" />}
+                </button>
+              )
+            })}
+          </div>
+          <button
+            id="btn-toggle-slice-include"
+            onClick={() => onToggleSliceIncluded(clampedSlice)}
+            className={`shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer border ${
+              isSliceIncluded
+                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+            }`}
+          >
+            <CheckSquare className="w-3 h-3" />
+            {isSliceIncluded
+              ? lang === 'id'
+                ? 'Irisan Aktif (Simpson)'
+                : 'Included in Vol'
+              : lang === 'id'
+                ? 'Dikecualikan'
+                : 'Excluded'}
+          </button>
         </div>
       )}
 
@@ -743,7 +976,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
           <div className="flex-1 flex flex-col gap-1">
             <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-400">
               <span>
-                R-R {t.viewport.phase} {phase + 1}/{cmrCase.phaseCount} ({triggerTimeMs} ms)
+                R-R {t.viewport.phase} {phase + 1}/{Math.max(1, cmrCase.phaseCount)} ({triggerTimeMs} ms)
               </span>
               <div className="flex items-center gap-1.5">
                 <button
@@ -757,7 +990,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                       : 'bg-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {t.viewport.snapEd}
+                  {t.viewport.snapEd} ({cmrCase.edPhase + 1})
                 </button>
                 <button
                   onClick={() => {
@@ -770,12 +1003,11 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                       : 'bg-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {t.viewport.snapEs}
+                  {t.viewport.snapEs} ({cmrCase.esPhase + 1})
                 </button>
               </div>
             </div>
             <div className="relative h-5 flex items-center">
-              {/* Background stylized ECG trace */}
               <svg
                 viewBox="0 0 240 20"
                 preserveAspectRatio="none"
@@ -791,8 +1023,8 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               <input
                 type="range"
                 min={0}
-                max={cmrCase.phaseCount - 1}
-                value={phase}
+                max={Math.max(0, cmrCase.phaseCount - 1)}
+                value={Math.min(phase, Math.max(0, cmrCase.phaseCount - 1))}
                 onChange={(e) => {
                   if (isPlaying) onTogglePlay()
                   onPhaseChange(Number(e.target.value))
@@ -802,19 +1034,19 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             </div>
           </div>
 
-          {/* Slice Stack Slider (Basal -> Apical) */}
+          {/* Slice Stack Slider */}
           {activeSeries.sliceCount > 1 && (
-            <div className="w-40 sm:w-48 flex flex-col gap-1 border-l border-slate-800 pl-3">
+            <div className="w-36 sm:w-44 flex flex-col gap-1 border-l border-slate-800 pl-3">
               <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-400">
                 <span>
-                  {t.viewport.slice} {clampedSlice + 1}/{activeSeries.sliceCount}
+                  {t.viewport.slice} {clampedSlice + 1}/{totalSlices}
                 </span>
                 <span className="text-teal-400">{sliceRegionLabel}</span>
               </div>
               <input
                 type="range"
                 min={0}
-                max={activeSeries.sliceCount - 1}
+                max={Math.max(0, totalSlices - 1)}
                 value={clampedSlice}
                 onChange={(e) => onSliceChange(Number(e.target.value))}
                 className="cmr-slider w-full"

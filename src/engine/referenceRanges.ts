@@ -109,6 +109,7 @@ export function computeFunctionMetrics(cmrCase: CmrCase): ComputedFunctionMetric
   let rvesvRawMl = 0
 
   for (const slice of cmrCase.saxContours) {
+    if (slice.included === false) continue
     const endoEdCm2 = polygonAreaNormalized(slice.ed.lvEndo) * areaScaleCm2
     const endoEsCm2 = polygonAreaNormalized(slice.es.lvEndo) * areaScaleCm2
     const epiEdCm2 = polygonAreaNormalized(slice.ed.lvEpi) * areaScaleCm2

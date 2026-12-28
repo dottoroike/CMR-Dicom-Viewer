@@ -20,6 +20,8 @@ export type SeriesType =
   | 'FLOW_AO'
   | 'FLOW_MPA'
   | 'PERFUSION'
+  | 'ANATOMY'
+  | 'LOCALIZER'
 
 export type TissueSubTab = 'lge' | 't1_ecv' | 't2' | 't2_star' | 'perfusion'
 
@@ -30,6 +32,7 @@ export type ColorLut = 'grayscale' | 'inferno' | 'turbo' | 'viridis'
 export type ViewportTool =
   | 'wl'
   | 'pan_zoom'
+  | 'seed_lv'
   | 'contour_lv_endo'
   | 'contour_lv_epi'
   | 'contour_rv_endo'
@@ -80,6 +83,10 @@ export interface SliceContours {
 export interface SlicePhaseContours {
   ed: SliceContours
   es: SliceContours
+  /** Whether this slice is included in Simpson volumetric summation (allows excluding basal atrial / apical-cap slices like cvi42) */
+  included?: boolean
+  /** Detected LV center in normalized image coordinates (0..1) */
+  lvCenter?: Point2D
 }
 
 export interface AhaSegmentData {
@@ -194,6 +201,7 @@ export interface DicomSeries {
   type: SeriesType
   title: string
   protocol: string
+  seriesNumber?: number
   sliceCount: number
   phaseCount: number
   sliceThicknessMm: number
@@ -203,6 +211,8 @@ export interface DicomSeries {
   dicomImages?: ParsedDicomImage[]
   /** Optional 2D [sliceIndex][phaseIndex] matrix for true SAX Cine slice + phase scrubbing */
   dicomGrid?: ParsedDicomImage[][]
+  /** Rendered miniature preview thumbnail for cvi42-style series filmstrip */
+  thumbnailDataUrl?: string
 }
 
 export interface CmrCase {
