@@ -1011,24 +1011,24 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
 
   return (
     <div ref={containerRef} className="flex flex-col h-full bg-[#05070A] relative select-none overflow-hidden">
-      {/* Slim Floating Workstation Toolbar (cvi42 style) */}
-      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#0D1117]/95 border-b border-slate-800/80 flex-wrap">
-        <div className="flex items-center gap-1 flex-wrap">
+      {/* Slim Single-Row Workstation Toolbar (cvi42 style — zero wasted vertical wrap!) */}
+      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#0D1117]/95 border-b border-slate-800/80 flex-nowrap overflow-x-auto">
+        <div className="flex items-center gap-0.5 shrink-0">
           {(
             [
-              { id: 'wl', icon: Contrast, label: t.viewport.tools.wl },
-              { id: 'pan_zoom', icon: Move, label: t.viewport.tools.pan_zoom },
-              { id: 'seed_lv', icon: Crosshair, label: lang === 'id' ? 'Klik LV' : 'Seed LV' },
+              { id: 'wl', icon: Contrast, label: t.viewport.tools.wl, short: 'W/L' },
+              { id: 'pan_zoom', icon: Move, label: t.viewport.tools.pan_zoom, short: 'Pan' },
+              { id: 'seed_lv', icon: Crosshair, label: lang === 'id' ? 'Klik Pusat LV (Auto)' : 'Seed LV', short: lang === 'id' ? 'Klik LV' : 'LV' },
               ...(activeSeries.type === 'SAX_CINE'
-                ? [{ id: 'seed_rv' as const, icon: Crosshair, label: lang === 'id' ? 'Klik RV' : 'Seed RV', dot: '#f59e0b' }]
+                ? [{ id: 'seed_rv' as const, icon: Crosshair, label: lang === 'id' ? 'Klik Kavitas RV (Auto)' : 'Seed RV', short: lang === 'id' ? 'Klik RV' : 'RV', dot: '#f59e0b' }]
                 : []),
-              { id: 'contour_lv_endo', icon: PenTool, label: t.viewport.tools.contour_lv_endo, dot: '#ef4444' },
-              { id: 'contour_lv_epi', icon: PenTool, label: t.viewport.tools.contour_lv_epi, dot: '#10b981' },
+              { id: 'contour_lv_endo', icon: PenTool, label: t.viewport.tools.contour_lv_endo, short: 'LV Endo', dot: '#ef4444' },
+              { id: 'contour_lv_epi', icon: PenTool, label: t.viewport.tools.contour_lv_epi, short: 'LV Epi', dot: '#10b981' },
               ...(activeSeries.type === 'SAX_CINE'
-                ? [{ id: 'contour_rv_endo' as const, icon: PenTool, label: t.viewport.tools.contour_rv_endo, dot: '#f59e0b' }]
+                ? [{ id: 'contour_rv_endo' as const, icon: PenTool, label: t.viewport.tools.contour_rv_endo, short: 'RV', dot: '#f59e0b' }]
                 : []),
-              { id: 'ruler', icon: Ruler, label: t.viewport.tools.ruler },
-              { id: 'roi', icon: Circle, label: t.viewport.tools.roi },
+              { id: 'ruler', icon: Ruler, label: t.viewport.tools.ruler, short: 'mm' },
+              { id: 'roi', icon: Circle, label: t.viewport.tools.roi, short: 'ROI' },
             ] as const
           ).map((item) => {
             const Icon = item.icon
@@ -1039,7 +1039,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
                 id={`tool-${item.id}`}
                 onClick={() => setTool(item.id)}
                 title={item.label}
-                className={`flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   active
                     ? item.id === 'seed_lv'
                       ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/60'
@@ -1051,26 +1051,27 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               >
                 {'dot' in item && (
                   <span
-                    className="w-2 h-2 rounded-full shrink-0"
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{ backgroundColor: item.dot }}
                   />
                 )}
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden 2xl:inline">{item.label}</span>
+                <span className="hidden xl:inline">{item.short}</span>
               </button>
             )
           })}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
           {/* AI Auto-Contour Button */}
           <button
             id="btn-ai-autocontour"
             onClick={onRunAiAutoContour}
             disabled={aiScanning}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-teal-600 hover:bg-teal-500 disabled:opacity-60 text-slate-950 transition-colors cursor-pointer"
+            title={t.topbar.aiAutoContour}
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap bg-teal-600 hover:bg-teal-500 disabled:opacity-60 text-slate-950 transition-colors cursor-pointer"
           >
-            <Sparkles className={`w-3.5 h-3.5 ${aiScanning ? 'animate-spin' : ''}`} />
+            <Sparkles className={`w-3.5 h-3.5 shrink-0 ${aiScanning ? 'animate-spin' : ''}`} />
             <span>{aiScanning ? t.topbar.analyzing : t.topbar.aiAutoContour}</span>
           </button>
 
@@ -1080,14 +1081,14 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               id="btn-cardiac-focus"
               onClick={handleToggleCardiacFocus}
               title={lang === 'id' ? 'Zoom Fokus Jantung (cvi42 Auto-Crop)' : 'Cardiac Focus Auto-Zoom'}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                 cardiacFocused
                   ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
                   : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              <Focus className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">{lang === 'id' ? 'Fokus LV' : 'LV Zoom'}</span>
+              <Focus className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden 2xl:inline">{lang === 'id' ? 'Fokus LV' : 'LV Zoom'}</span>
             </button>
           )}
 
@@ -1097,7 +1098,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
               id="btn-toggle-spokes"
               onClick={() => setShowAhaSpokes((v) => !v)}
               title={lang === 'id' ? 'Tampilkan 6 Sektor AHA di Irisan' : 'Show 6 AHA Sector Spokes'}
-              className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+              className={`p-1 rounded-md text-xs transition-colors cursor-pointer ${
                 showAhaSpokes ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
               }`}
             >
@@ -1109,7 +1110,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             id="btn-toggle-contours"
             onClick={() => setShowContours((v) => !v)}
             title={t.viewport.showContours}
-            className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+            className={`p-1 rounded-md text-xs transition-colors cursor-pointer ${
               showContours ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-300'
             }`}
           >
@@ -1120,7 +1121,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             id="btn-toggle-colormap"
             onClick={() => setShowColorOverlay((v) => !v)}
             title={t.viewport.showOverlay}
-            className={`p-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+            className={`p-1 rounded-md text-xs transition-colors cursor-pointer ${
               showColorOverlay ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-300'
             }`}
           >
@@ -1131,21 +1132,21 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
             id="btn-toggle-quad"
             onClick={onToggleQuad}
             title={quadMode ? t.topbar.singleView : t.topbar.quadView}
-            className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition-colors cursor-pointer ${
               quadMode
                 ? 'bg-teal-500/20 text-teal-200 ring-1 ring-teal-500/40'
                 : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
             }`}
           >
-            {quadMode ? <Square className="w-3.5 h-3.5" /> : <Grid2x2 className="w-3.5 h-3.5" />}
-            <span className="hidden lg:inline">{quadMode ? t.topbar.singleView : t.topbar.quadView}</span>
+            {quadMode ? <Square className="w-3.5 h-3.5 shrink-0" /> : <Grid2x2 className="w-3.5 h-3.5 shrink-0" />}
+            <span className="hidden 2xl:inline">{quadMode ? t.topbar.singleView : t.topbar.quadView}</span>
           </button>
 
           {annotations.length > 0 && (
             <button
               onClick={() => setAnnotations([])}
               title={t.viewport.clearAnnot}
-              className="p-1.5 rounded-md text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
+              className="p-1 rounded-md text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -1154,7 +1155,7 @@ export const CmrViewport: React.FC<CmrViewportProps> = ({
           <button
             onClick={resetView}
             title={t.viewport.resetView}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+            className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>

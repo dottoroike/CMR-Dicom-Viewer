@@ -442,6 +442,52 @@ export function morphCloseMask(mask: Uint8Array, w: number, h: number, radius = 
   return ero
 }
 
+/** 3x3 morphological opening (erode -> dilate) to snip narrow leak bridges into chest wall fat */
+export function morphOpenMask(mask: Uint8Array, w: number, h: number, radius = 1): Uint8Array {
+  const ero = new Uint8Array(w * h)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let all = 1
+      for (let dy = -radius; dy <= radius && all; dy++) {
+        const yy = y + dy
+        if (yy < 0 || yy >= h) {
+          all = 0
+          break
+        }
+        const row = yy * w
+        for (let dx = -radius; dx <= radius; dx++) {
+          const xx = x + dx
+          if (xx < 0 || xx >= w || !mask[row + xx]) {
+            all = 0
+            break
+          }
+        }
+      }
+      ero[y * w + x] = all
+    }
+  }
+  const dil = new Uint8Array(w * h)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let any = 0
+      for (let dy = -radius; dy <= radius && !any; dy++) {
+        const yy = y + dy
+        if (yy < 0 || yy >= h) continue
+        const row = yy * w
+        for (let dx = -radius; dx <= radius; dx++) {
+          const xx = x + dx
+          if (xx >= 0 && xx < w && ero[row + xx]) {
+            any = 1
+            break
+          }
+        }
+      }
+      dil[y * w + x] = any
+    }
+  }
+  return dil
+}
+
 /**
  * Trace clean outer boundary of a binary mask via Moore-Neighbor tracing and return a smooth
  * resampled normalized contour (0..1). Used by BOTH Paint/Arsiran Brush and Smart RV Auto-Segmentation!

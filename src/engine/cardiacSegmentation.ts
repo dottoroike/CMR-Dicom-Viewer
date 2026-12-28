@@ -10,6 +10,7 @@ import {
   enforceOutsidePolygon,
   extractContourFromBinaryMask,
   morphCloseMask,
+  morphOpenMask,
   rasterizePolygonToMask,
   resampleClosedPolygon,
 } from './contourEditor'
@@ -296,7 +297,8 @@ export function segmentSliceFromLvSeed(
   img: ParsedDicomImage,
   seed: Point2D,
   estimatedRadiusNorm?: number,
-  isSystole = false
+  isSystole = false,
+  motion?: { grid: Float32Array; size: number } | null
 ): SliceContours {
   const fovXMm = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
   const fovYMm = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
@@ -405,8 +407,8 @@ export function segmentSliceFromLvSeed(
     })
   }
 
-  // Smart RV Auto-Segmentation: Pre-Bridged 2D Blood-Pool Region-Growing + LV Septal Fence + Zero-Overlap!
-  const smartRv = segmentRvFromBloodPool(img, lvEpi, seed, isSystole, undefined, bloodRef)
+  // Smart RV Auto-Segmentation: Pre-Bridged 2D Blood-Pool Region-Growing + LV Septal Fence + Anti-Fat Motion Gate!
+  const smartRv = segmentRvFromBloodPool(img, lvEpi, seed, isSystole, undefined, bloodRef, motion)
   let rvEndo: Point2D[] = smartRv
 
   // Fallback septal-hugging crescent ONLY if BFS returned empty yet clear bright RV blood exists adjacent to septum
@@ -480,13 +482,11 @@ export function segmentSliceFromLvSeed(
 }
 
 /**
- * Smart 2D Blood-Pool RV Auto-Segmentation & 1-Click RV Seed Tracker (v2 — Trabeculation Pre-Bridged!):
+ * Smart 2D Blood-Pool RV Auto-Segmentation & 1-Click RV Seed Tracker (v3 — Anti-Chest-Fat Motion Shield!):
  * 1. Builds a hard LV Epicardial septal fence so RV NEVER crosses into LV myocardium.
- * 2. Scans the full inferior-to-anterior RVOT sector (120°..298° — 8 o'clock to 12:30 o'clock!) so basal RVOT
- *    horns are completely captured while dark liver (6–8 o'clock) and dark lung (1–3 o'clock) are cleanly rejected.
- * 3. Pre-bridges dark septomarginal trabeculation bands via morphological closing BEFORE connected-component BFS
- *    so trabeculations never cut the RV blood pool in half!
- * 4. Enforces strict non-overlap with LV Epicardium (`enforceOutsidePolygon`) + clockwise 12-o'clock alignment.
+ * 2. Scans the full inferior-to-anterior RVOT sector (122°..298°) with proportional apical depth tapering.
+ * 3. Rejects static bright subcutaneous chest-wall fat via temporal motion gating + blood-matched upper cap.
+ * 4. Bridges trabeculations (closing r=1) and snips narrow leak fingers (opening r=1) before contour extraction!
  */
 export function segmentRvFromBloodPool(
   img: ParsedDicomImage,
@@ -494,7 +494,8 @@ export function segmentRvFromBloodPool(
   lvCenter: Point2D,
   isSystole = false,
   manualRvSeed?: Point2D,
-  lvBloodRef?: number
+  lvBloodRef?: number,
+  motion?: { grid: Float32Array; size: number } | null
 ): Point2D[] {
   const fovXMm = Math.max(120, img.columns * (img.pixelSpacingMm[1] || 1.35))
   const fovYMm = Math.max(120, img.rows * (img.pixelSpacingMm[0] || 1.35))
@@ -607,12 +608,18 @@ export function segmentRvFromBloodPool(
   const seedGy = Math.min(gridSize - 2, Math.max(1, Math.floor(rvSeed.y * gridSize)))
   if (lvForbidden[seedGy * gridSize + seedGx]) return []
 
-  // Step 2: Build bright RV blood-pool candidate mask inside physiological RV envelope (including anterior RVOT!)
-  const lowThresh = Math.max(0.24, rvBloodRef * (manualRvSeed ? 0.45 : 0.50))
-  const highThresh = 0.945
-  const maxFromLvMm = lvEpiRadiusMm + (manualRvSeed ? 56 : isSystole ? 32 : 44)
-  // Full RV crescent from inferior corner (8 o'clock) to anterior RVOT (12:30 o'clock) spans ~75-90 mm!
-  const maxSpreadMm = manualRvSeed ? 95 : isSystole ? 68 : 88
+  // Step 2: Build bright RV blood-pool candidate mask inside physiological RV envelope
+  // Proportional apical taper: wide at Basal RVOT (lvEpiR ~38mm -> ~42mm depth), compact at Apical RV (lvEpiR ~24mm -> ~26mm depth)!
+  const autoDepthMm = isSystole
+    ? Math.max(18, Math.min(32, lvEpiRadiusMm * 0.85))
+    : Math.max(24, Math.min(44, lvEpiRadiusMm * 1.15))
+  const maxFromLvMm = lvEpiRadiusMm + (manualRvSeed ? 56 : autoDepthMm)
+  // Full RV crescent span scales proportionally with heart size (wide at basal RVOT, tight at apex!)
+  const maxSpreadMm = manualRvSeed ? 95 : Math.max(46, Math.min(88, lvEpiRadiusMm * 2.35))
+
+  // Tight blood-matched intensity window: rejects BOTH dark lung/liver AND hyper-bright chest-wall subcutaneous fat!
+  const lowThresh = Math.max(0.24, rvBloodRef * (manualRvSeed ? 0.45 : 0.54))
+  const highThresh = Math.min(0.91, Math.max(bloodRef * 1.14, rvBloodRef * 1.16))
 
   const rvSeedDeg = ((Math.atan2((rvSeed.y - lvCenter.y) * fovYMm, (rvSeed.x - lvCenter.x) * fovXMm) * 180) / Math.PI + 360) % 360
   const sectorMinDeg = manualRvSeed ? rvSeedDeg - 115 : 122
@@ -651,36 +658,38 @@ export function segmentRvFromBloodPool(
       if (distSeedMm > maxSpreadMm) continue
 
       const val = normVal(px, py)
-      if (val >= lowThresh && val <= highThresh) {
-        candidateMask[idx] = 1
+      if (val < lowThresh || val > highThresh) continue
+
+      // Anti-Chest-Wall-Fat Temporal Motion Shield: static outer fat far from LV septum has near-zero cardiac motion!
+      if (motion && !manualRvSeed && distLvMm > lvEpiRadiusMm + 11) {
+        const mVal = sampleMotion(motion, px, py)
+        if (mVal < 0.08 && val > bloodRef * 0.92) continue
       }
+      candidateMask[idx] = 1
     }
   }
   candidateMask[seedGy * gridSize + seedGx] = 1
 
-  // Step 3: PRE-BRIDGE dark trabeculations & horizontal moderator band BEFORE connected-component BFS!
-  // This fuses the inferior RV lobe and superior/anterior RVOT lobe into ONE single connected cavity!
-  const bridged = morphCloseMask(candidateMask, gridSize, gridSize, 2)
+  // Step 3: Bridge intra-cavity trabeculations (radius 1 = ~2.6mm) WITHOUT jumping across dark pericardium into chest fat!
+  const bridged = morphCloseMask(candidateMask, gridSize, gridSize, 1)
   for (let i = 0; i < bridged.length; i++) {
     if (lvForbidden[i]) bridged[i] = 0
   }
 
   // Step 4: Connected-Component BFS starting from rvSeed inside the trabeculation-bridged blood pool!
-  const rvMask = new Uint8Array(gridSize * gridSize)
+  const rvMaskRaw = new Uint8Array(gridSize * gridSize)
   const visited = new Uint8Array(gridSize * gridSize)
   const queue = new Int32Array(gridSize * gridSize)
   let head = 0
   let tail = 0
   const startIdx = seedGy * gridSize + seedGx
   visited[startIdx] = 1
-  rvMask[startIdx] = 1
+  rvMaskRaw[startIdx] = 1
   queue[tail++] = startIdx
 
   const dirs = [-1, 1, -gridSize, gridSize]
-  let fgPixels = 0
   while (head < tail) {
     const idx = queue[head++]
-    fgPixels++
     const gx = idx % gridSize
     const gy = (idx - gx) / gridSize
     for (let d = 0; d < 4; d++) {
@@ -691,12 +700,20 @@ export function segmentRvFromBloodPool(
       if (Math.abs(nx - gx) + Math.abs(ny - gy) !== 1) continue
       if (visited[nIdx] || !bridged[nIdx] || lvForbidden[nIdx]) continue
       visited[nIdx] = 1
-      rvMask[nIdx] = 1
+      rvMaskRaw[nIdx] = 1
       queue[tail++] = nIdx
     }
   }
 
-  // Physical area sanity check (cm²): allow large basal RV+RVOT cross-sections (up to ~65 cm²), reject noise specks
+  // Step 5: Snip off any thin 1-2 cell leak finger into subcutaneous chest fat via morphological opening!
+  const rvMask = morphOpenMask(rvMaskRaw, gridSize, gridSize, 1)
+  let fgPixels = 0
+  for (let i = 0; i < rvMask.length; i++) {
+    if (lvForbidden[i]) rvMask[i] = 0
+    if (rvMask[i]) fgPixels++
+  }
+
+  // Physical area sanity check (cm²): allow large basal RV+RVOT cross-sections (up to ~68 cm²), reject noise specks
   const cellAreaCm2 = ((fovXMm / gridSize) * (fovYMm / gridSize)) / 100
   const areaCm2 = fgPixels * cellAreaCm2
   const minAreaCm2 = manualRvSeed ? 0.5 : 1.8
@@ -819,8 +836,8 @@ export function segmentRealDicomSaxStack(
             y: Number((det.center.y * 0.72 + prior.y * 0.28).toFixed(4)),
           }
 
-    const edContours = segmentSliceFromLvSeed(edImg, blendedCenter, det.radiusNorm, false)
-    const esContours = segmentSliceFromLvSeed(esImg, blendedCenter, det.radiusNorm * 0.72, true)
+    const edContours = segmentSliceFromLvSeed(edImg, blendedCenter, det.radiusNorm, false, sMotion)
+    const esContours = segmentSliceFromLvSeed(esImg, blendedCenter, det.radiusNorm * 0.72, true, sMotion)
 
     sliceConfidences[sIdx] = det.confidence
     edBrightFracs[sIdx] = measureCavityBrightFraction(edImg, blendedCenter, det.radiusNorm)
